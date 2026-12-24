@@ -1,0 +1,2 @@
+# Pinned to the version verified on Python 3.12 (PubSub.ping / PONG behavior).
+redis==8.2.1
