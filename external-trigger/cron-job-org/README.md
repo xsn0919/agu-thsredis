@@ -37,6 +37,14 @@ GitHub PAT 建议使用 **fine-grained PAT**，只授权 `xsn0919/agu-thsredis` 
 - 若 dispatch 返回 403，再补 `Contents: Read`（不要给写权限）
 - 设置 30–90 天有效期，到期前轮换并重新运行本脚本
 
+## 验证记录（2026-12-25，北京时间）
+
+- 10:43 临时任务（GET workflow 元数据，验证后已删除）：携带自定义 `Authorization` 头访问 GitHub 成功，计划 10:43:00、实际 10:43:08，`status=1`、`HTTP 200`。
+- 11:50 下午主触发 `9155995`：计划 11:50:00、实际 11:50:21（`jitter=21789 ms`），`status=1`、`HTTP 204`；GitHub 于 11:50:23 创建 run `51719881504`（`workflow_dispatch`，`head=8b3c27a`，标题 `Redex 信号提醒 [afternoon]`），11:50:52 进入 `Run notifier`。
+- 12:00 下午备用 `9155996`：计划 12:00:00、实际 12:00:40（`jitter=40497 ms`），`status=1`、`HTTP 204`；GitHub 于 12:00:41 创建 run `51721101821`，状态 `pending`（未分配 Runner / 未启动 job），同一时刻只有 `51719881504` 一个监听进程。
+- 12:06 运行 `setup_jobs.py` 幂等更新 4 个任务：4 条 `updated`，任务总数仍为 19（含账户原有 15 个禁用任务），下次执行时间保持 12-28 08:00 / 08:15 / 11:50 / 12:00，任务历史保留。
+- 上午 08:00 / 08:15 任务创建时（10:41）已过当天计划时间，首次自动执行是 2026-12-28（周一）；它们与已验证的下午任务使用同一套请求模板与认证头。
+
 ## 检查与排障
 
 - 任务列表/下次执行时间：cron-job.org 控制台，或 `GET https://api.cron-job.org/jobs`（`Authorization: Bearer <CJO_API_KEY>`）。
