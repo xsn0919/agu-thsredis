@@ -41,6 +41,9 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(s.redis_port, 6378)
         self.assertEqual(s.redis_password, "redis-secret")
         self.assertEqual(s.redis_channel, "channel-secret")
+        self.assertEqual(s.redis_channel_2, "")
+        self.assertEqual(s.redis_channels, ("channel-secret",))
+        self.assertEqual(s.channel_stagger_seconds, 2.0)
         self.assertEqual(s.smtp_port, 465)
         self.assertEqual(s.smtp_security, "auto")
         self.assertEqual(s.mail_from, "sender@example.com")
@@ -84,12 +87,16 @@ class ConfigTests(unittest.TestCase):
 
     def test_empty_values_fall_back_to_defaults(self):
         s = make_settings(
-            REDIS_HOST="", REDIS_PORT="", SMTP_SECURITY="", SMTP_PORT="",
-            NOTIFY_BATCH="", NOTIFY_UNKNOWN="", NOTIFY_STARTUP="",
-            DEDUPE_SECONDS="", REDIS_ALERT_AFTER="", MAIL_FROM="",
+            REDIS_HOST="", REDIS_PORT="", REDIS_CHANNEL_2="",
+            SMTP_SECURITY="", SMTP_PORT="", NOTIFY_BATCH="",
+            NOTIFY_UNKNOWN="", NOTIFY_STARTUP="", DEDUPE_SECONDS="",
+            REDIS_ALERT_AFTER="", CHANNEL_STAGGER_SECONDS="", MAIL_FROM="",
         )
         self.assertEqual(s.redis_host, "8.148.243.22")
         self.assertEqual(s.redis_port, 6378)
+        self.assertEqual(s.redis_channel_2, "")
+        self.assertEqual(s.redis_channels, ("channel-secret",))
+        self.assertEqual(s.channel_stagger_seconds, 2.0)
         self.assertEqual(s.smtp_port, 465)
         self.assertEqual(s.smtp_security, "auto")
         self.assertEqual(s.mail_from, "sender@example.com")
@@ -98,6 +105,41 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(s.notify_startup)
         self.assertEqual(s.dedupe_seconds, 3.0)
         self.assertEqual(s.redis_alert_after, 5)
+
+    def test_second_channel_config_and_secret_repr(self):
+        s = make_settings(REDIS_CHANNEL_2="channel-two-secret")
+        self.assertEqual(s.redis_channels, ("channel-secret", "channel-two-secret"))
+        self.assertEqual(s.channel_slot("channel-secret"), 1)
+        self.assertEqual(s.channel_slot("channel-two-secret"), 2)
+        self.assertIsNone(s.channel_slot("unknown-channel"))
+        text = repr(s)
+        self.assertNotIn("channel-two-secret", text)
+        redacted = s.redact("a channel-secret b channel-two-secret c redis-secret")
+        for secret in ("channel-secret", "channel-two-secret", "redis-secret"):
+            self.assertNotIn(secret, redacted)
+        self.assertIn("***", redacted)
+
+    def test_second_channel_validation(self):
+        with self.assertRaises(n.ConfigError) as ctx:
+            n.load_settings(make_env(REDIS_CHANNEL_2="channel-secret"))
+        self.assertIn("REDIS_CHANNEL_2", str(ctx.exception))
+        self.assertNotIn("channel-secret", str(ctx.exception))
+
+        with self.assertRaises(n.ConfigError) as ctx:
+            n.load_settings(make_env(REDIS_CHANNEL_2="line1\nline2"))
+        self.assertIn("REDIS_CHANNEL_2", str(ctx.exception))
+        self.assertNotIn("line1", str(ctx.exception))
+
+    def test_channel_stagger_option(self):
+        self.assertEqual(make_settings(CHANNEL_STAGGER_SECONDS="0").channel_stagger_seconds, 0.0)
+        self.assertEqual(make_settings(CHANNEL_STAGGER_SECONDS="1.5").channel_stagger_seconds, 1.5)
+        with self.assertRaises(n.ConfigError) as ctx:
+            n.load_settings(make_env(CHANNEL_STAGGER_SECONDS="31"))
+        self.assertIn("CHANNEL_STAGGER_SECONDS", str(ctx.exception))
+        self.assertNotIn("31", str(ctx.exception))
+        with self.assertRaises(n.ConfigError) as ctx:
+            n.load_settings(make_env(CHANNEL_STAGGER_SECONDS="nan"))
+        self.assertIn("CHANNEL_STAGGER_SECONDS", str(ctx.exception))
 
     def test_port_defaults_follow_security(self):
         self.assertEqual(make_settings(SMTP_SECURITY="ssl").smtp_port, 465)
@@ -297,6 +339,17 @@ class DedupeAndTrackerTests(unittest.TestCase):
         disabled = n.DedupeCache(0, clock=lambda: now[0])
         self.assertFalse(disabled.is_duplicate("x"))
         self.assertFalse(disabled.is_duplicate("x"))
+
+    def test_dedupe_is_independent_per_channel(self):
+        now = [100.0]
+        cache = n.DedupeCache(3.0, clock=lambda: now[0])
+        self.assertFalse(cache.is_duplicate("same", "chan-a"))
+        self.assertTrue(cache.is_duplicate("same", "chan-a"))
+        self.assertFalse(cache.is_duplicate("same", "chan-b"))
+        self.assertTrue(cache.is_duplicate("same", "chan-b"))
+        self.assertFalse(cache.is_duplicate("other", "chan-a"))
+        now[0] = 103.0
+        self.assertFalse(cache.is_duplicate("same", "chan-a"))
 
     def test_redis_alert_tracker(self):
         now = [0.0]
@@ -625,6 +678,59 @@ class DispatcherTests(unittest.TestCase):
             d.submit("s", "t", "h")
         d.close(flush_seconds=0.1)  # 幂等
 
+    def test_channel_stagger_due_time_helper(self):
+        clock = [100.0]
+        d = n.MailDispatcher(
+            lambda s, t, h: None,
+            logger=self.logger,
+            channel_stagger_seconds=2.0,
+            clock=lambda: clock[0],
+        )
+        item_a = n.OutgoingMail(1, "k", "s", "t", "h", channel="chan-a")
+        item_b = n.OutgoingMail(2, "k", "s", "t", "h", channel="chan-b")
+        d._last_dispatch_channel = "chan-a"
+        d._last_dispatch_at = 99.0
+        self.assertEqual(d._due_at(item_a), 0.0)
+        self.assertEqual(d._due_at(item_b), 101.0)
+        item_b.next_attempt_at = 102.0
+        self.assertEqual(d._due_at(item_b), 102.0)
+        item_b.channel = ""
+        self.assertEqual(d._due_at(item_b), 102.0)
+
+        disabled = n.MailDispatcher(
+            lambda s, t, h: None,
+            logger=self.logger,
+            channel_stagger_seconds=0.0,
+            clock=lambda: clock[0],
+        )
+        disabled._last_dispatch_channel = "chan-a"
+        disabled._last_dispatch_at = 99.0
+        item_c = n.OutgoingMail(3, "k", "s", "t", "h", channel="chan-b")
+        self.assertEqual(disabled._due_at(item_c), 0.0)
+
+    def test_channel_stagger_delays_only_when_switching_channels(self):
+        import time
+
+        sent = []
+        d = n.MailDispatcher(
+            lambda s, t, h: sent.append((s, time.monotonic())),
+            logger=self.logger,
+            initial_attempts=1,
+            channel_stagger_seconds=0.15,
+        )
+        with self.assertLogs(self.logger, level="INFO") as cm:
+            d.start()
+            d.submit("first", "t", "h", kind="测试", channel="chan-secret-a")
+            self.assertTrue(wait_until(lambda: len(sent) == 1))
+            d.submit("second", "t", "h", kind="测试", channel="chan-secret-b")
+            self.assertTrue(wait_until(lambda: len(sent) == 2, timeout=2.0))
+            d.close(flush_seconds=0.5)
+        self.assertEqual([item[0] for item in sent], ["first", "second"])
+        self.assertGreaterEqual(sent[1][1] - sent[0][1], 0.1)
+        log_text = "\n".join(cm.output)
+        self.assertNotIn("chan-secret-a", log_text)
+        self.assertNotIn("chan-secret-b", log_text)
+
 
 class RecordingNotifier:
     def __init__(self, fail=False):
@@ -632,10 +738,10 @@ class RecordingNotifier:
         self.mails = []
         self.closed = False
 
-    def submit(self, subject, text, html_body, kind="提醒"):
+    def submit(self, subject, text, html_body, kind="提醒", channel=""):
         if self.fail:
             raise RuntimeError("notifier down smtp-secret to@example.com")
-        self.mails.append((subject, text, html_body, kind))
+        self.mails.append((subject, text, html_body, kind, channel))
 
     def close(self):
         self.closed = True
@@ -708,6 +814,41 @@ class ProcessorTests(unittest.TestCase):
         self.assertIn("***", log_text)
         self.assertNotIn("smtp-secret", log_text)
         self.assertNotIn("to@example.com", log_text)
+
+    def test_channels_render_separately_and_dedupe_independently(self):
+        notifier = RecordingNotifier()
+        settings = make_settings(REDIS_CHANNEL_2="channel-two-secret")
+        processor = self.make_processor(settings, notifier)
+        single = json.dumps(
+            {"code": "600777", "strategy": "CA1", "type": 1, "price": 5.56},
+            ensure_ascii=False,
+        )
+        with self.assertLogs(self.logger, level="INFO") as cm:
+            self.assertEqual(processor.handle_raw(single, "channel-secret"), "single")
+            self.assertEqual(processor.handle_raw(single, "channel-two-secret"), "single")
+            self.assertEqual(processor.handle_raw(single, "channel-secret"), "duplicate")
+            self.assertEqual(processor.handle_raw("hello", "channel-two-secret"), "unknown")
+
+        self.assertEqual([m[3] for m in notifier.mails], ["单只信号", "单只信号", "未识别消息"])
+        self.assertEqual(
+            [m[4] for m in notifier.mails],
+            ["channel-secret", "channel-two-secret", "channel-two-secret"],
+        )
+        self.assertTrue(notifier.mails[0][0].startswith("[开单信号][channel-secret] 买入 600777"))
+        self.assertTrue(
+            notifier.mails[1][0].startswith("[开单信号][channel-two-secret] 买入 600777")
+        )
+        self.assertIn("来源频道: channel-secret", notifier.mails[0][1])
+        self.assertNotIn("channel-two-secret", notifier.mails[0][1])
+        self.assertIn("来源频道: channel-two-secret", notifier.mails[1][1])
+        self.assertIn("来源频道", notifier.mails[1][2])
+        self.assertIn(">channel-two-secret</code>", notifier.mails[1][2])
+        self.assertIn("频道 channel-two-secret", notifier.mails[2][2])
+        log_text = "\n".join(cm.output)
+        for name in ("channel-secret", "channel-two-secret", "600777", "CA1"):
+            self.assertNotIn(name, log_text)
+        self.assertIn("频道2", log_text)
+        self.assertIn("按频道独立去重", log_text)
 
 
 class RenderingTests(unittest.TestCase):
@@ -837,23 +978,80 @@ class RenderingTests(unittest.TestCase):
         subject, _, _ = n.render_signal(settings, n.parse_message("oops"), FIXED_NOW)
         self.assertEqual(subject, "[ALERT] 未识别消息")
 
+    def test_channel_label_and_escape_in_rendered_subjects_and_bodies(self):
+        data = {"code": "600777", "strategy": "CA1", "type": 1, "price": 5.56}
+        subject, text, html_body = n.render_signal(
+            self.settings, make_classification(data), FIXED_NOW, channel="chan<A>"
+        )
+        self.assertEqual(subject, "[开单信号][chan<A>] 买入 600777 · 策略 CA1 · 信号价 5.56")
+        self.assertIn("【原始开单信号提醒 · 频道 chan<A>】", text)
+        self.assertIn("来源频道: chan<A>", text)
+        self.assertIn("来源频道", html_body)
+        self.assertIn(">chan&lt;A&gt;</code>", html_body)
+        self.assertIn("原始开单信号提醒 · 频道 chan&lt;A&gt;", html_body)
+
+        batch_subject, batch_text, batch_html = n.render_signal(
+            self.settings,
+            make_classification([{"code": "600777", "strategy": "CA1", "type": 1}]),
+            FIXED_NOW,
+            channel="chan<A>",
+        )
+        self.assertEqual(batch_subject, "[开单信号][chan<A>] 批量信号 1 只（买入 1 / 卖出 0）")
+        self.assertIn("来源频道: chan<A>", batch_text)
+        self.assertIn("来源频道：<strong>chan&lt;A&gt;</strong>", batch_html)
+
+        unknown_subject, unknown_text, unknown_html = n.render_signal(
+            self.settings, n.parse_message("oops"), FIXED_NOW, channel="chan<A>"
+        )
+        self.assertEqual(unknown_subject, "[开单信号][chan<A>] 未识别消息")
+        self.assertIn("来源频道: chan<A>", unknown_text)
+        self.assertIn("来源频道：<strong>chan&lt;A&gt;</strong>", unknown_html)
+
+    def test_channel_name_cannot_inject_subject_headers(self):
+        data = {"code": "600777", "strategy": "CA1", "type": 1}
+        channel = "chan\nBcc: evil@example.com\r\n<script>"
+        subject, text, html_body = n.render_signal(
+            self.settings, make_classification(data), FIXED_NOW, channel=channel
+        )
+        self.assertNotIn("\n", subject)
+        self.assertNotIn("\r", subject)
+        self.assertTrue(subject.startswith("[开单信号][chan Bcc: evil@example.com <script>]"))
+        self.assertNotIn(channel, text)
+        self.assertNotIn("<script>", html_body)
+        self.assertIn("&lt;script&gt;", html_body)
+
     def test_test_mail(self):
         subject, text, html_body = n.render_test_mail(self.settings, FIXED_NOW)
         self.assertEqual(subject, "[开单信号] 邮件通道测试")
         self.assertIn("不代表", text)
         self.assertIn("2026-01-05 09:31:02", text)
+        self.assertIn("已配置监听频道: channel-secret", text)
         self.assertIn("邮件通道测试", html_body)
+
+        two = make_settings(REDIS_CHANNEL_2="channel-two-secret")
+        _, text2, html2 = n.render_test_mail(two, FIXED_NOW)
+        self.assertIn("channel-secret、channel-two-secret", text2)
+        self.assertIn("channel-secret、channel-two-secret", html2)
 
     def test_startup_mail(self):
         deadline = datetime(2026, 1, 5, 11, 35, tzinfo=n.BEIJING_TZ)
         subject, text, html_body = n.render_startup(
             self.settings, "上午窗口（北京时间 01-05 11:35 截止）", deadline, FIXED_NOW
         )
-        self.assertEqual(subject, "[开单信号] 监听已启动")
+        self.assertEqual(subject, "[开单信号][channel-secret] 监听已启动")
+        self.assertIn("监听频道: channel-secret", text)
         self.assertIn("上午窗口", text)
         self.assertIn("2026-01-05 11:35:00", text)
         self.assertIn("不代表已收到任何信号", text)
         self.assertIn("2026-01-05 11:35:00", html_body)
+
+        two = make_settings(REDIS_CHANNEL_2="channel-two-secret")
+        subject2, text2, html2 = n.render_startup(
+            two, "上午窗口", deadline, FIXED_NOW
+        )
+        self.assertEqual(subject2, "[开单信号][channel-secret、channel-two-secret] 监听已启动")
+        self.assertIn("channel-secret、channel-two-secret", text2)
+        self.assertIn("channel-secret、channel-two-secret", html2)
 
     def test_redis_alert_redacts_secrets(self):
         error = (
@@ -862,16 +1060,30 @@ class RenderingTests(unittest.TestCase):
         )
         settings = make_settings(MAIL_CC="cc@example.com")
         subject, text, html_body = n.render_redis_alert(settings, 5, error, FIXED_NOW)
-        self.assertEqual(subject, "[开单信号] 监听异常：Redex 订阅连续失败")
+        self.assertEqual(subject, "[开单信号][channel-secret] 监听异常：Redex 订阅连续失败")
+        self.assertIn("监听频道: channel-secret", text)
         self.assertIn("连续失败次数: 5", text)
-        self.assertIn("***", text)
+        # 错误字段必须脱敏；频道名只在“监听频道”标签行显式出现一次
+        error_line = next(line for line in text.splitlines() if line.startswith("最近一次错误:"))
+        for secret in ("redis-secret", "channel-secret", "smtp-secret", "sender@example.com"):
+            self.assertNotIn(secret, error_line)
+        self.assertIn("***", error_line)
         self.assertIn("***", html_body)
         for secret in (
-            "redis-secret", "channel-secret", "smtp-secret",
+            "redis-secret", "smtp-secret",
             "sender@example.com", "to@example.com", "cc@example.com",
         ):
             self.assertNotIn(secret, text)
             self.assertNotIn(secret, html_body)
+
+        two = make_settings(REDIS_CHANNEL_2="channel-two-secret")
+        subject2, text2, html2 = n.render_redis_alert(two, 5, error, FIXED_NOW)
+        self.assertEqual(
+            subject2,
+            "[开单信号][channel-secret、channel-two-secret] 监听异常：Redex 订阅连续失败",
+        )
+        self.assertIn("监听频道: channel-secret、channel-two-secret", text2)
+        self.assertIn("channel-secret、channel-two-secret", html2)
 
 
 if __name__ == "__main__":

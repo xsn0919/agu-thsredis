@@ -53,8 +53,8 @@ class RecordingNotifier:
         self.mails = []
         self.closed = False
 
-    def submit(self, subject, text, html_body, kind="提醒"):
-        self.mails.append((subject, text, html_body, kind))
+    def submit(self, subject, text, html_body, kind="提醒", channel=""):
+        self.mails.append((subject, text, html_body, kind, channel))
 
     def close(self):
         self.closed = True
@@ -66,6 +66,8 @@ class FakePubSub:
         self.closed = False
         self.ack_done = False
         self.channel = None
+        self.channels = []
+        self._pending_acks = []
 
     def __enter__(self):
         return self
@@ -74,28 +76,38 @@ class FakePubSub:
         self.closed = True
         return False
 
-    def subscribe(self, channel):
-        self.channel = channel
+    def subscribe(self, *channels):
+        self.channels = list(channels)
+        self.channel = self.channels[0] if self.channels else None
+        self._pending_acks = list(channels)
         self.ack_done = False
-        self.client.subscribed.append(channel)
+        self.client.subscribed.extend(channels)
 
     def get_message(self, timeout=0.0):
-        if not self.ack_done:
+        mode = self.client.ack_mode
+        if not self.ack_done and self._pending_acks:
             self.ack_done = True
-            mode = self.client.ack_mode
             if mode == "wrong":
                 return {"type": "message", "channel": "wrong", "data": "x"}
+            if mode == "partial":
+                return {"type": "subscribe", "channel": self._pending_acks.pop(0), "data": 1}
             if mode == "none":
                 self.client.clock.now += timeout
                 return None
-            return {"type": "subscribe", "channel": self.channel, "data": 1}
+            return {"type": "subscribe", "channel": self._pending_acks.pop(0), "data": 1}
+        if self._pending_acks and mode == "normal":
+            return {"type": "subscribe", "channel": self._pending_acks.pop(0), "data": 1}
         if not self.client.script:
             self.client.clock.now += timeout
             return None
         action = self.client.script.pop(0)
         kind = action[0]
         if kind == "msg":
-            return {"type": "message", "channel": self.channel, "data": action[1]}
+            if len(action) == 3:
+                channel, data = action[1], action[2]
+            else:
+                channel, data = self.channel, action[1]
+            return {"type": "message", "channel": channel, "data": data}
         if kind == "pong":
             return {"type": "pong", "channel": None, "data": ""}
         if kind == "none":
@@ -300,19 +312,149 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(self.clock.sleeps, [1.0, 2.0, 3.0, 3.0, 1.0])
         self.assertEqual(stats.heartbeats, 0)
         self.assertEqual(len(notifier.mails), 1)
-        subject, text, html_body, kind = notifier.mails[0]
+        subject, text, html_body, kind, channel = notifier.mails[0]
         self.assertEqual(kind, "Redis 告警")
-        self.assertEqual(subject, "[开单信号] 监听异常：Redex 订阅连续失败")
+        self.assertEqual(subject, "[开单信号][channel-secret] 监听异常：Redex 订阅连续失败")
+        self.assertEqual(channel, "")
+        self.assertIn("监听频道: channel-secret", text)
         self.assertIn("连续失败次数: 2", text)
-        self.assertIn("***", text)
+        error_line = next(line for line in text.splitlines() if line.startswith("最近一次错误:"))
+        for secret in (
+            "redis-secret", "channel-secret", "sender@example.com", "to@example.com"
+        ):
+            self.assertNotIn(secret, error_line)
+        self.assertIn("***", error_line)
         self.assertIn("***", html_body)
-        for secret in ("redis-secret", "channel-secret", "sender@example.com", "to@example.com"):
-            self.assertNotIn(secret, text)
-            self.assertNotIn(secret, html_body)
+        self.assertNotIn("redis-secret", text)
+        self.assertNotIn("redis-secret", html_body)
+        self.assertNotIn("sender@example.com", text)
+        self.assertNotIn("to@example.com", html_body)
         log_text = "\n".join(cm.output)
         self.assertIn("连续第 5 次", log_text)
         self.assertIn("***", log_text)
         for secret in ("redis-secret", "channel-secret", "sender@example.com", "to@example.com"):
+            self.assertNotIn(secret, log_text)
+
+    def test_two_channel_subscription_route_logs_and_alert(self):
+        settings = make_settings(
+            REDIS_CHANNEL="chan-a",
+            REDIS_CHANNEL_2="chan-b",
+            DEDUPE_SECONDS="10",
+            REDIS_ALERT_AFTER="2",
+        )
+        notifier = RecordingNotifier()
+        single = json.dumps(
+            {"code": "600777", "strategy": "CA1", "type": 1, "price": 5.56},
+            ensure_ascii=False,
+        )
+        client = FakeRedisClient(
+            self.clock,
+            script=[
+                ("msg", "chan-a", single),
+                ("msg", "chan-b", single),
+                ("msg", "chan-a", single),
+                ("msg", "chan-b", "xintiao"),
+                ("msg", "not-subscribed", "hello"),
+                ("msg", "chan-b", "exit"),
+            ],
+        )
+        factory = FakeFactory([client])
+        listener = self.make_listener(settings, factory, notifier, status_interval=1.0)
+        with self.assertLogs(self.logger, level="INFO") as cm:
+            stats = listener.run(5.0)
+
+        self.assertEqual(client.subscribed, ["chan-a", "chan-b"])
+        self.assertEqual(factory.created, 1)
+        self.assertEqual(stats.single, 2)
+        self.assertEqual(stats.duplicates, 1)
+        self.assertEqual(stats.heartbeats, 1)
+        self.assertEqual(stats.skipped, 1)
+        self.assertEqual(stats.exits, 1)
+        self.assertEqual(stats.errors, 0)
+        self.assertEqual(stats.channel_stats(1).single, 1)
+        self.assertEqual(stats.channel_stats(1).duplicates, 1)
+        self.assertEqual(stats.channel_stats(1).heartbeats, 0)
+        self.assertEqual(stats.channel_stats(2).single, 1)
+        self.assertEqual(stats.channel_stats(2).heartbeats, 1)
+        self.assertEqual(stats.channel_stats(2).exits, 1)
+        self.assertEqual(stats.channel_stats(2).skipped, 0)
+        self.assertEqual([m[3] for m in notifier.mails], ["单只信号", "单只信号"])
+        self.assertEqual([m[4] for m in notifier.mails], ["chan-a", "chan-b"])
+        self.assertTrue(notifier.mails[0][0].startswith("[开单信号][chan-a] 买入 600777"))
+        self.assertTrue(notifier.mails[1][0].startswith("[开单信号][chan-b] 买入 600777"))
+        self.assertIn("来源频道: chan-a", notifier.mails[0][1])
+        self.assertNotIn("chan-b", notifier.mails[0][1])
+        self.assertIn("来源频道: chan-b", notifier.mails[1][1])
+        self.assertIn(">chan-a</code>", notifier.mails[0][2])
+        self.assertIn(">chan-b</code>", notifier.mails[1][2])
+
+        log_text = "\n".join(cm.output)
+        self.assertIn("已连接 Redex 并订阅频道", log_text)
+        self.assertIn("共 2 个", log_text)
+        self.assertIn("频道1", log_text)
+        self.assertIn("频道2", log_text)
+        self.assertIn("未订阅频道", log_text)
+        for secret in ("chan-a", "chan-b", "redis-secret", "600777", "CA1"):
+            self.assertNotIn(secret, log_text)
+
+        # 两个频道共用同一条 Redis 连接；连接失败告警里带上两个频道名，错误字段仍脱敏
+        fail_client = FakeRedisClient(
+            self.clock,
+            fail_enter=redis.ConnectionError("connect failed chan-a chan-b redis-secret"),
+        )
+        fail_factory = FakeFactory([fail_client])
+        alert_notifier = RecordingNotifier()
+        alert_listener = self.make_listener(
+            settings,
+            fail_factory,
+            alert_notifier,
+            max_backoff=1.0,
+            alert_tracker=n.RedisAlertTracker(2, cooldown=100.0, clock=self.clock),
+        )
+        with self.assertLogs(self.logger, level="INFO") as alert_logs:
+            alert_stats = alert_listener.run(4.0)
+        self.assertEqual(alert_stats.single, 0)
+        self.assertEqual(len(alert_notifier.mails), 1)
+        subject, text, html_body, kind, channel = alert_notifier.mails[0]
+        self.assertEqual(kind, "Redis 告警")
+        self.assertEqual(channel, "")
+        self.assertEqual(
+            subject, "[开单信号][chan-a、chan-b] 监听异常：Redex 订阅连续失败"
+        )
+        self.assertIn("监听频道: chan-a、chan-b", text)
+        error_line = next(line for line in text.splitlines() if line.startswith("最近一次错误:"))
+        self.assertNotIn("chan-a", error_line)
+        self.assertNotIn("chan-b", error_line)
+        self.assertNotIn("redis-secret", error_line)
+        self.assertIn("***", error_line)
+        self.assertIn("chan-a、chan-b", html_body)
+        alert_log_text = "\n".join(alert_logs.output)
+        for secret in ("chan-a", "chan-b", "redis-secret"):
+            self.assertNotIn(secret, alert_log_text)
+
+    def test_partial_subscribe_ack_triggers_reconnect(self):
+        settings = make_settings(REDIS_CHANNEL="chan-a", REDIS_CHANNEL_2="chan-b", REDIS_ALERT_AFTER="0")
+        notifier = RecordingNotifier()
+        partial = FakeRedisClient(self.clock, ack_mode="partial")
+        good = FakeRedisClient(self.clock, script=[("msg", "chan-b", "xintiao")])
+        factory = FakeFactory([partial, good])
+        listener = self.make_listener(
+            settings, factory, notifier, io_timeout=2.0, receive_timeout=1.0, idle_seconds=10.0
+        )
+        with self.assertLogs(self.logger, level="INFO") as cm:
+            stats = listener.run(8.0)
+        self.assertEqual(factory.created, 2)
+        self.assertEqual(partial.subscribed, ["chan-a", "chan-b"])
+        self.assertTrue(partial.closed)
+        self.assertTrue(partial.pubsub_obj.closed)
+        self.assertEqual(stats.heartbeats, 1)
+        self.assertEqual(stats.channel_stats(2).heartbeats, 1)
+        self.assertEqual(notifier.mails, [])
+        log_text = "\n".join(cm.output)
+        self.assertIn("未收到频道订阅确认", log_text)
+        self.assertIn("已恢复", log_text)
+        self.assertEqual(self.clock.sleeps, [1.0])
+        for secret in ("chan-a", "chan-b"):
             self.assertNotIn(secret, log_text)
 
     def test_unstable_flapping_connections_trigger_alert(self):
@@ -490,10 +632,11 @@ class WindowAndCliTests(unittest.TestCase):
     def test_cli_test_mail_dry_run_subprocess(self):
         config_keys = {
             "REDIS_HOST", "REDIS_PORT", "REDIS_PASSWORD", "REDIS_CHANNEL",
-            "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY", "SMTP_USER", "SMTP_PASS",
-            "MAIL_FROM", "MAIL_TO", "MAIL_CC", "MAIL_SUBJECT_PREFIX",
-            "NOTIFY_BATCH", "NOTIFY_UNKNOWN", "NOTIFY_STARTUP",
-            "DEDUPE_SECONDS", "REDIS_ALERT_AFTER",
+            "REDIS_CHANNEL_2", "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY",
+            "SMTP_USER", "SMTP_PASS", "MAIL_FROM", "MAIL_TO", "MAIL_CC",
+            "MAIL_SUBJECT_PREFIX", "NOTIFY_BATCH", "NOTIFY_UNKNOWN",
+            "NOTIFY_STARTUP", "DEDUPE_SECONDS", "REDIS_ALERT_AFTER",
+            "CHANNEL_STAGGER_SECONDS",
         }
         env = {k: v for k, v in os.environ.items() if k not in config_keys}
         env["PYTHONIOENCODING"] = "utf-8"

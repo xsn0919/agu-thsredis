@@ -18,7 +18,7 @@ import ssl
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -50,6 +50,7 @@ PENDING_BACKOFF = (30.0, 60.0, 120.0, 300.0)
 FLUSH_SECONDS = 25.0
 SMTP_TIMEOUT = 15.0
 REDIS_ALERT_COOLDOWN = 1800.0
+CHANNEL_STAGGER_SECONDS = 2.0
 
 KIND_SINGLE = "single"
 KIND_BATCH = "batch"
@@ -110,6 +111,7 @@ class Settings:
     redis_port: int = 6378
     redis_password: str = field(default="", repr=False)
     redis_channel: str = field(default="", repr=False)
+    redis_channel_2: str = field(default="", repr=False)
     smtp_host: str = ""
     smtp_port: int = 465
     smtp_security: str = "auto"
@@ -124,13 +126,26 @@ class Settings:
     notify_startup: bool = False
     dedupe_seconds: float = 3.0
     redis_alert_after: int = 5
+    channel_stagger_seconds: float = CHANNEL_STAGGER_SECONDS
+
+    @property
+    def redis_channels(self) -> tuple[str, ...]:
+        """已配置的监听频道（保持配置顺序，自动忽略未配置的第二频道）。"""
+        return tuple(c for c in (self.redis_channel, self.redis_channel_2) if c)
+
+    def channel_slot(self, channel: str) -> int | None:
+        """返回频道在日志中使用的序号（1 起），未知频道返回 None。"""
+        try:
+            return self.redis_channels.index(channel) + 1
+        except ValueError:
+            return None
 
     def redact(self, text: Any) -> str:
-        """把日志/错误信息里可能出现的凭据和邮箱地址替换掉。"""
+        """把日志/错误信息里可能出现的凭据、频道名和邮箱地址替换掉。"""
         out = str(text)
         secrets = {
             self.redis_password,
-            self.redis_channel,
+            *self.redis_channels,
             self.smtp_user,
             self.smtp_pass,
             self.mail_from,
@@ -270,10 +285,17 @@ def load_settings(
     redis_port = _parse_int("REDIS_PORT", get("REDIS_PORT"), 6378, 1, 65535, errors)
     redis_password = get("REDIS_PASSWORD")
     redis_channel = get("REDIS_CHANNEL")
+    redis_channel_2 = get("REDIS_CHANNEL_2")
     if "\n" in redis_host or "\r" in redis_host:
         errors.append("REDIS_HOST 不能包含换行符")
-    if "\n" in redis_channel or "\r" in redis_channel:
-        errors.append("REDIS_CHANNEL 不能包含换行符")
+    for name, value in (
+        ("REDIS_CHANNEL", redis_channel),
+        ("REDIS_CHANNEL_2", redis_channel_2),
+    ):
+        if "\n" in value or "\r" in value:
+            errors.append(f"{name} 不能包含换行符")
+    if redis_channel and redis_channel_2 and redis_channel == redis_channel_2:
+        errors.append("REDIS_CHANNEL_2 不能与 REDIS_CHANNEL 相同")
     if require_redis:
         if not redis_password:
             missing.append("REDIS_PASSWORD")
@@ -330,6 +352,14 @@ def load_settings(
     redis_alert_after = _parse_int(
         "REDIS_ALERT_AFTER", get("REDIS_ALERT_AFTER"), 5, 0, 10000, errors
     )
+    channel_stagger_seconds = _parse_float(
+        "CHANNEL_STAGGER_SECONDS",
+        get("CHANNEL_STAGGER_SECONDS"),
+        CHANNEL_STAGGER_SECONDS,
+        0.0,
+        30.0,
+        errors,
+    )
 
     if missing:
         errors.insert(0, "缺少必填配置: " + ", ".join(missing))
@@ -341,6 +371,7 @@ def load_settings(
         redis_port=redis_port,
         redis_password=redis_password,
         redis_channel=redis_channel,
+        redis_channel_2=redis_channel_2,
         smtp_host=smtp_host,
         smtp_port=smtp_port,
         smtp_security=security,
@@ -355,6 +386,7 @@ def load_settings(
         notify_startup=notify_startup,
         dedupe_seconds=dedupe_seconds,
         redis_alert_after=redis_alert_after,
+        channel_stagger_seconds=channel_stagger_seconds,
     )
 
 
@@ -571,24 +603,72 @@ def _subject_prefix(settings: Settings) -> str:
     return settings.subject_prefix.strip() or "[开单信号]"
 
 
-def _single_subject(settings: Settings, item: SignalItem) -> str:
+def _channel_text(channel: Any, limit: int = 120) -> str:
+    """频道名只写入邮件内容；日志路径不得调用本函数。"""
+    if not channel:
+        return ""
+    return _header_text(channel, limit)
+
+
+def _channels_label(channels: Iterable[str], limit: int = 240) -> str:
+    labels: list[str] = []
+    for channel in channels:
+        label = _channel_text(channel, 80)
+        if label:
+            labels.append(label)
+    return _clip("、".join(labels), limit)
+
+
+def _subject_with_channel(settings: Settings, rest: str, channel: Any = "") -> str:
+    prefix = _subject_prefix(settings)
+    tag = _channel_text(channel, 64)
+    head = f"{prefix}[{tag}]" if tag else prefix
+    return _header_text(f"{head} {rest}")
+
+
+def _source_heading(base: str, channel: Any) -> str:
+    name = _channel_text(channel)
+    return f"【{base} · 频道 {name}】" if name else f"【{base}】"
+
+
+def _source_eyebrow(base: str, channel: Any) -> str:
+    name = _channel_text(channel)
+    return f"{base} · 频道 {name}" if name else base
+
+
+def _source_html(channel: Any) -> str:
+    name = _channel_text(channel)
+    if not name:
+        return ""
+    return (
+        '<p style="margin:0 0 12px;font-size:13px;color:#52606d;">'
+        f"来源频道：<strong>{html.escape(name)}</strong></p>"
+    )
+
+
+def _single_subject(settings: Settings, item: SignalItem, channel: str = "") -> str:
     parts = [
-        _subject_prefix(settings),
         _header_text(item.label, 24),
         _header_text(_clip(item.code, 32), 32),
         "· 策略 " + _header_text(_clip(item.strategy, 40), 40),
     ]
     if item.price is not None:
         parts.append("· 信号价 " + _header_text(_clip(item.price, 24), 24))
-    return _header_text(" ".join(parts))
+    return _subject_with_channel(settings, " ".join(parts), channel)
 
 
-def _single_rows(item: SignalItem) -> list[tuple[str, str]]:
-    rows: list[tuple[str, str]] = [
-        ("方向", item.label),
-        ("证券代码", item.code),
-        ("策略", item.strategy),
-    ]
+def _single_rows(item: SignalItem, channel: str = "") -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    channel_name = _channel_text(channel)
+    if channel_name:
+        rows.append(("来源频道", channel_name))
+    rows.extend(
+        [
+            ("方向", item.label),
+            ("证券代码", item.code),
+            ("策略", item.strategy),
+        ]
+    )
     if item.price is not None:
         rows.append(("信号价", item.price))
     signal_time = _signal_time_text(item.fields)
@@ -678,16 +758,20 @@ def _badge_style(side: str) -> str:
 
 
 def render_single(
-    settings: Settings, item: SignalItem, raw: str, received_at: datetime | None = None
+    settings: Settings,
+    item: SignalItem,
+    raw: str,
+    received_at: datetime | None = None,
+    channel: str = "",
 ) -> tuple[str, str, str]:
     received = format_beijing(received_at or beijing_now())
-    subject = _single_subject(settings, item)
-    rows = _single_rows(item)
+    subject = _single_subject(settings, item, channel)
+    rows = _single_rows(item, channel)
     pretty = _pretty_json(item.fields)
     notes = [SINGLE_TYPE_NOTE] if item.side not in {"buy", "sell"} else []
 
     text_lines = [
-        "【原始开单信号提醒】",
+        _source_heading("原始开单信号提醒", channel),
         "",
         f"[重要] {IMPORTANT_NOTICE}",
         "",
@@ -722,7 +806,13 @@ def render_single(
     )
     body_parts.append(_html_raw_blocks(pretty, raw))
     title = f"{item.label} {item.code}"
-    html_body = _html_shell(title, "原始开单信号提醒", item.label, _badge_style(item.side), "".join(body_parts))
+    html_body = _html_shell(
+        title,
+        _source_eyebrow("原始开单信号提醒", channel),
+        item.label,
+        _badge_style(item.side),
+        "".join(body_parts),
+    )
     return subject, text, html_body
 
 
@@ -732,34 +822,42 @@ def render_batch(
     raw: str,
     data: Any,
     received_at: datetime | None = None,
+    channel: str = "",
 ) -> tuple[str, str, str]:
     received = format_beijing(received_at or beijing_now())
     summary = _batch_summary(_batch_counts(items), len(items))
-    subject = _header_text(f"{_subject_prefix(settings)} {summary}")
+    subject = _subject_with_channel(settings, summary, channel)
+    channel_name = _channel_text(channel)
     pretty = _pretty_json(data)
 
     item_lines = [_batch_item_line(i, item) for i, item in enumerate(items, 1)]
     text_lines = [
-        "【原始开单信号提醒 · 批量】",
+        _source_heading("原始开单信号提醒 · 批量", channel),
         "",
         f"[重要] {IMPORTANT_NOTICE}",
         "",
-        summary,
-        "",
-        *item_lines,
-        "",
-        "[说明] " + BATCH_TYPE_NOTE,
-        f"接收时间（北京时间）: {received}",
-        "",
-        "原始消息（格式化 JSON）:",
-        pretty,
-        "",
-        "原始消息（未经格式化）:",
-        raw,
-        "",
-        "--",
-        _FOOTER,
     ]
+    if channel_name:
+        text_lines.extend([f"来源频道: {channel_name}", ""])
+    text_lines.extend(
+        [
+            summary,
+            "",
+            *item_lines,
+            "",
+            "[说明] " + BATCH_TYPE_NOTE,
+            f"接收时间（北京时间）: {received}",
+            "",
+            "原始消息（格式化 JSON）:",
+            pretty,
+            "",
+            "原始消息（未经格式化）:",
+            raw,
+            "",
+            "--",
+            _FOOTER,
+        ]
+    )
     text = "\n".join(text_lines)
 
     trs = []
@@ -785,33 +883,52 @@ def render_batch(
         '<th style="padding:8px 10px;text-align:left;border-bottom:1px solid #e4e7eb;">信号价</th>'
         "</tr>" + "".join(trs) + "</table>"
     )
-    body_parts = [
-        f'<p style="margin:0 0 12px;font-size:15px;font-weight:600;">{html.escape(summary)}</p>',
-        table,
-        (
-            '<div style="margin:0 0 14px;padding:10px 12px;background:#f7f8fa;border-left:4px solid #9aa5b1;color:#3e4c59;font-size:13px;">'
-            f"{html.escape(BATCH_TYPE_NOTE)}</div>"
-        ),
-        f'<p style="margin:0 0 14px;font-size:13px;color:#52606d;">接收时间（北京时间）：{html.escape(received)}</p>',
-        _html_raw_blocks(pretty, raw),
-    ]
+    body_parts = []
+    source_html = _source_html(channel)
+    if source_html:
+        body_parts.append(source_html)
+    body_parts.extend(
+        [
+            f'<p style="margin:0 0 12px;font-size:15px;font-weight:600;">{html.escape(summary)}</p>',
+            table,
+            (
+                '<div style="margin:0 0 14px;padding:10px 12px;background:#f7f8fa;border-left:4px solid #9aa5b1;color:#3e4c59;font-size:13px;">'
+                f"{html.escape(BATCH_TYPE_NOTE)}</div>"
+            ),
+            f'<p style="margin:0 0 14px;font-size:13px;color:#52606d;">接收时间（北京时间）：{html.escape(received)}</p>',
+            _html_raw_blocks(pretty, raw),
+        ]
+    )
     html_body = _html_shell(
-        f"批量信号 {len(items)} 只", "原始开单信号提醒 · 批量", "批量", "#52606d", "".join(body_parts)
+        f"批量信号 {len(items)} 只",
+        _source_eyebrow("原始开单信号提醒 · 批量", channel),
+        "批量",
+        "#52606d",
+        "".join(body_parts),
     )
     return subject, text, html_body
 
 
 def render_unknown(
-    settings: Settings, raw: str, reason: str, received_at: datetime | None = None
+    settings: Settings,
+    raw: str,
+    reason: str,
+    received_at: datetime | None = None,
+    channel: str = "",
 ) -> tuple[str, str, str]:
     received = format_beijing(received_at or beijing_now())
-    subject = _header_text(f"{_subject_prefix(settings)} 未识别消息")
-    text = "\n".join(
+    subject = _subject_with_channel(settings, "未识别消息", channel)
+    channel_name = _channel_text(channel)
+    text_lines = [
+        _source_heading("原始开单信号提醒 · 未识别消息", channel),
+        "",
+        f"[重要] {IMPORTANT_NOTICE}",
+        "",
+    ]
+    if channel_name:
+        text_lines.extend([f"来源频道: {channel_name}", ""])
+    text_lines.extend(
         [
-            "【原始开单信号提醒 · 未识别消息】",
-            "",
-            f"[重要] {IMPORTANT_NOTICE}",
-            "",
             "监听频道收到了一条未识别为开单信号的消息，原样转发如下，请自行判断。",
             f"分类原因: {reason}",
             f"接收时间（北京时间）: {received}",
@@ -823,12 +940,16 @@ def render_unknown(
             _FOOTER,
         ]
     )
+    text = "\n".join(text_lines)
     body = (
-        '<p style="margin:0 0 12px;font-size:14px;">监听频道收到了一条未识别为开单信号的消息，原样转发如下，请自行判断。</p>'
+        _source_html(channel)
+        + '<p style="margin:0 0 12px;font-size:14px;">监听频道收到了一条未识别为开单信号的消息，原样转发如下，请自行判断。</p>'
         f'<p style="margin:0 0 12px;font-size:13px;color:#52606d;">分类原因：{html.escape(reason)}<br>接收时间（北京时间）：{html.escape(received)}</p>'
         + _html_raw_blocks(None, raw)
     )
-    html_body = _html_shell("未识别消息", "原始开单信号提醒", "未识别", "#8a6d1d", body)
+    html_body = _html_shell(
+        "未识别消息", _source_eyebrow("原始开单信号提醒", channel), "未识别", "#8a6d1d", body
+    )
     return subject, text, html_body
 
 
@@ -836,29 +957,42 @@ def render_signal(
     settings: Settings,
     classification: Classification,
     received_at: datetime | None = None,
+    channel: str = "",
 ) -> tuple[str, str, str]:
     if classification.kind == KIND_SINGLE:
         item = classification.items[0]
-        return render_single(settings, item, classification.raw, received_at)
+        return render_single(settings, item, classification.raw, received_at, channel)
     if classification.kind == KIND_BATCH:
         return render_batch(
-            settings, classification.items, classification.raw, classification.data, received_at
+            settings,
+            classification.items,
+            classification.raw,
+            classification.data,
+            received_at,
+            channel,
         )
     if classification.kind == KIND_UNKNOWN:
-        return render_unknown(settings, classification.raw, classification.reason, received_at)
+        return render_unknown(
+            settings, classification.raw, classification.reason, received_at, channel
+        )
     raise ValueError(f"不可渲染的消息类型: {classification.kind}")
 
 
 def render_test_mail(settings: Settings, now: datetime | None = None) -> tuple[str, str, str]:
     moment = format_beijing(now or beijing_now())
     subject = _header_text(f"{_subject_prefix(settings)} 邮件通道测试")
-    text = "\n".join(
+    channels_label = _channels_label(settings.redis_channels)
+    text_lines = [
+        "【邮件通道测试】",
+        "",
+        "这是一封由 signal-notifier 发送的测试邮件。",
+        "如果你收到这封邮件，说明 GitHub Actions / 本机到 SMTP 服务器的发信链路可用。",
+        "注意：测试邮件发送成功不代表 Redex 频道已连接，也不代表曾收到任何开单信号。",
+    ]
+    if channels_label:
+        text_lines.append(f"已配置监听频道: {channels_label}")
+    text_lines.extend(
         [
-            "【邮件通道测试】",
-            "",
-            "这是一封由 signal-notifier 发送的测试邮件。",
-            "如果你收到这封邮件，说明 GitHub Actions / 本机到 SMTP 服务器的发信链路可用。",
-            "注意：测试邮件发送成功不代表 Redex 频道已连接，也不代表曾收到任何开单信号。",
             "",
             f"发送时间（北京时间）: {moment}",
             "",
@@ -866,10 +1000,18 @@ def render_test_mail(settings: Settings, now: datetime | None = None) -> tuple[s
             _FOOTER,
         ]
     )
+    text = "\n".join(text_lines)
+    extra = ""
+    if channels_label:
+        extra = (
+            '<p style="margin:0 0 12px;font-size:14px;">已配置监听频道：'
+            f"<strong>{html.escape(channels_label)}</strong></p>"
+        )
     body = (
         '<p style="margin:0 0 12px;font-size:14px;">这是一封由 <strong>signal-notifier</strong> 发送的测试邮件。</p>'
         '<p style="margin:0 0 12px;font-size:14px;">如果你收到这封邮件，说明 GitHub Actions / 本机到 SMTP 服务器的发信链路可用。</p>'
-        '<p style="margin:0 0 12px;padding:10px 12px;background:#f7f8fa;border-left:4px solid #9aa5b1;color:#3e4c59;font-size:13px;">'
+        + extra
+        + '<p style="margin:0 0 12px;padding:10px 12px;background:#f7f8fa;border-left:4px solid #9aa5b1;color:#3e4c59;font-size:13px;">'
         "测试邮件发送成功<strong>不代表</strong> Redex 频道已连接，也不代表曾收到任何开单信号。</p>"
         f'<p style="margin:0;font-size:13px;color:#52606d;">发送时间（北京时间）：{html.escape(moment)}</p>'
     )
@@ -885,14 +1027,19 @@ def render_startup(
 ) -> tuple[str, str, str]:
     moment = format_beijing(now or beijing_now())
     deadline_text = format_beijing(deadline)
-    subject = _header_text(f"{_subject_prefix(settings)} 监听已启动")
-    text = "\n".join(
+    channels_label = _channels_label(settings.redis_channels)
+    subject = _subject_with_channel(settings, "监听已启动", channels_label)
+    text_lines = [
+        "【监听已启动】",
+        "",
+        "signal-notifier 已开始监听 Redex 频道，收到新的原始开单信号后会按配置发送提醒邮件。",
+        "本邮件只表示监听启动，不代表已收到任何信号、已委托或已成交。",
+        "",
+    ]
+    if channels_label:
+        text_lines.append(f"监听频道: {channels_label}")
+    text_lines.extend(
         [
-            "【监听已启动】",
-            "",
-            "signal-notifier 已开始监听 Redex 频道，收到新的原始开单信号后会按配置发送提醒邮件。",
-            "本邮件只表示监听启动，不代表已收到任何信号、已委托或已成交。",
-            "",
             f"运行模式: {mode_desc}",
             f"启动时间（北京时间）: {moment}",
             f"计划截止时间（北京时间）: {deadline_text}",
@@ -901,12 +1048,20 @@ def render_startup(
             _FOOTER,
         ]
     )
+    text = "\n".join(text_lines)
+    channel_row = ""
+    if channels_label:
+        channel_row = (
+            '<tr><td style="padding:8px 10px;color:#52606d;border-bottom:1px solid #eef0f2;width:200px;">监听频道</td>'
+            f'<td style="padding:8px 10px;border-bottom:1px solid #eef0f2;word-break:break-all;">{html.escape(channels_label)}</td></tr>'
+        )
     body = (
         '<p style="margin:0 0 12px;font-size:14px;">signal-notifier 已开始监听 Redex 频道，收到新的原始开单信号后会按配置发送提醒邮件。</p>'
         '<p style="margin:0 0 12px;padding:10px 12px;background:#f7f8fa;border-left:4px solid #9aa5b1;color:#3e4c59;font-size:13px;">'
         "本邮件只表示监听启动，不代表已收到任何信号、已委托或已成交。</p>"
         '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;border:1px solid #e4e7eb;font-size:14px;">'
-        f'<tr><td style="padding:8px 10px;color:#52606d;border-bottom:1px solid #eef0f2;width:200px;">运行模式</td><td style="padding:8px 10px;border-bottom:1px solid #eef0f2;">{html.escape(mode_desc)}</td></tr>'
+        + channel_row
+        + f'<tr><td style="padding:8px 10px;color:#52606d;border-bottom:1px solid #eef0f2;width:200px;">运行模式</td><td style="padding:8px 10px;border-bottom:1px solid #eef0f2;">{html.escape(mode_desc)}</td></tr>'
         f'<tr><td style="padding:8px 10px;color:#52606d;border-bottom:1px solid #eef0f2;">启动时间（北京时间）</td><td style="padding:8px 10px;border-bottom:1px solid #eef0f2;">{html.escape(moment)}</td></tr>'
         f'<tr><td style="padding:8px 10px;color:#52606d;">计划截止时间（北京时间）</td><td style="padding:8px 10px;">{html.escape(deadline_text)}</td></tr>'
         "</table>"
@@ -920,16 +1075,22 @@ def render_redis_alert(
     failure_count: int,
     error_text: str,
     now: datetime | None = None,
+    channels: Iterable[str] | None = None,
 ) -> tuple[str, str, str]:
     moment = format_beijing(now or beijing_now())
     safe_error = settings.redact(error_text)
-    subject = _header_text(f"{_subject_prefix(settings)} 监听异常：Redex 订阅连续失败")
-    text = "\n".join(
+    channels_label = _channels_label(settings.redis_channels if channels is None else channels)
+    subject = _subject_with_channel(settings, "监听异常：Redex 订阅连续失败", channels_label)
+    text_lines = [
+        "【监听异常：Redex 订阅连接连续失败】",
+        "",
+        "signal-notifier 无法正常订阅 Redex 频道，期间可能漏掉开单信号。脚本会继续自动重连。",
+        "",
+    ]
+    if channels_label:
+        text_lines.append(f"监听频道: {channels_label}")
+    text_lines.extend(
         [
-            "【监听异常：Redex 订阅连接连续失败】",
-            "",
-            "signal-notifier 无法正常订阅 Redex 频道，期间可能漏掉开单信号。脚本会继续自动重连。",
-            "",
             f"连续失败次数: {failure_count}",
             f"最近一次错误: {safe_error}",
             f"记录时间（北京时间）: {moment}",
@@ -939,10 +1100,18 @@ def render_redis_alert(
             _FOOTER,
         ]
     )
+    text = "\n".join(text_lines)
+    channel_row = ""
+    if channels_label:
+        channel_row = (
+            '<tr><td style="padding:8px 10px;color:#52606d;border-bottom:1px solid #eef0f2;width:180px;">监听频道</td>'
+            f'<td style="padding:8px 10px;border-bottom:1px solid #eef0f2;word-break:break-all;">{html.escape(channels_label)}</td></tr>'
+        )
     body = (
         '<p style="margin:0 0 12px;font-size:14px;">signal-notifier 无法正常订阅 Redex 频道，期间<strong>可能漏掉开单信号</strong>。脚本会继续自动重连。</p>'
         '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;border:1px solid #e4e7eb;font-size:14px;margin-bottom:14px;">'
-        f'<tr><td style="padding:8px 10px;color:#52606d;border-bottom:1px solid #eef0f2;width:180px;">连续失败次数</td><td style="padding:8px 10px;border-bottom:1px solid #eef0f2;">{failure_count}</td></tr>'
+        + channel_row
+        + f'<tr><td style="padding:8px 10px;color:#52606d;border-bottom:1px solid #eef0f2;width:180px;">连续失败次数</td><td style="padding:8px 10px;border-bottom:1px solid #eef0f2;">{failure_count}</td></tr>'
         f'<tr><td style="padding:8px 10px;color:#52606d;border-bottom:1px solid #eef0f2;">最近一次错误</td><td style="padding:8px 10px;border-bottom:1px solid #eef0f2;word-break:break-all;"><code>{html.escape(safe_error)}</code></td></tr>'
         f'<tr><td style="padding:8px 10px;color:#52606d;">记录时间（北京时间）</td><td style="padding:8px 10px;">{html.escape(moment)}</td></tr>'
         "</table>"
@@ -957,21 +1126,22 @@ def render_redis_alert(
 # ---------------------------------------------------------------------------
 
 class DedupeCache:
-    """按原始消息做短窗口内存去重；不跨进程/运行持久化。"""
+    """按 (频道, 原始消息) 做短窗口内存去重；不同频道互不影响，不跨进程/运行持久化。"""
 
     def __init__(self, ttl_seconds: float, clock: Callable[[], float] = time.monotonic):
         self.ttl_seconds = ttl_seconds
         self._clock = clock
         self._seen: dict[str, float] = {}
 
-    def is_duplicate(self, raw: str) -> bool:
+    def is_duplicate(self, raw: str, channel: str = "") -> bool:
         if self.ttl_seconds <= 0:
             return False
         now = self._clock()
         expired = [key for key, expiry in self._seen.items() if expiry <= now]
         for key in expired:
             del self._seen[key]
-        digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
+        payload = f"{channel}\x00{raw}" if channel else raw
+        digest = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()
         expiry = self._seen.get(digest)
         if expiry is not None and expiry > now:
             return True
@@ -1081,12 +1251,14 @@ class OutgoingMail:
     initial: bool = True
     retries: int = 0
     next_attempt_at: float = 0.0
+    channel: str = field(default="", repr=False)
 
 
 class MailDispatcher:
     """后台发信线程：新邮件立即尝试（共 3 次），失败进入内存待重试队列并指数退避。
 
-    日志只写邮件编号和类别，不写主题、正文、收件人，避免公开仓库的 Actions 日志泄漏信号或邮箱。
+    日志只写邮件编号和类别，不写主题、正文、收件人或频道名，避免公开仓库的 Actions 日志泄漏。
+    不同来源频道的邮件至少错开 channel_stagger_seconds 秒发送；同一频道不额外等待。
     """
 
     def __init__(
@@ -1099,6 +1271,7 @@ class MailDispatcher:
         initial_delays: tuple[float, ...] = INITIAL_DELAYS,
         pending_backoff: tuple[float, ...] = PENDING_BACKOFF,
         flush_seconds: float = FLUSH_SECONDS,
+        channel_stagger_seconds: float = CHANNEL_STAGGER_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ):
@@ -1109,6 +1282,7 @@ class MailDispatcher:
         self._initial_delays = tuple(initial_delays)
         self._pending_backoff = tuple(pending_backoff) or (30.0,)
         self._flush_seconds = max(0.0, flush_seconds)
+        self._channel_stagger = max(0.0, channel_stagger_seconds)
         self._clock = clock
         self._sleep = sleep
         self._cv = threading.Condition()
@@ -1118,6 +1292,8 @@ class MailDispatcher:
         self._flush_budget = self._flush_seconds
         self._next_id = 0
         self._thread: threading.Thread | None = None
+        self._last_dispatch_channel = ""
+        self._last_dispatch_at = 0.0
 
     def start(self) -> None:
         if self._thread is not None:
@@ -1125,14 +1301,34 @@ class MailDispatcher:
         self._thread = threading.Thread(target=self._run, name="mail-dispatcher", daemon=True)
         self._thread.start()
 
-    def submit(self, subject: str, text: str, html_body: str, kind: str = "提醒") -> None:
+    def submit(
+        self,
+        subject: str,
+        text: str,
+        html_body: str,
+        kind: str = "提醒",
+        channel: str = "",
+    ) -> None:
         with self._cv:
             if self._closing:
                 raise RuntimeError("邮件发送器已关闭")
             self._next_id += 1
-            item = OutgoingMail(self._next_id, kind, subject, text, html_body)
+            item = OutgoingMail(
+                self._next_id, kind, subject, text, html_body, channel=channel
+            )
             self._items.append(item)
             self._cv.notify_all()
+
+    def _due_at(self, item: OutgoingMail, now: float | None = None) -> float:
+        due = item.next_attempt_at
+        if (
+            self._channel_stagger > 0
+            and item.channel
+            and self._last_dispatch_channel
+            and item.channel != self._last_dispatch_channel
+        ):
+            due = max(due, self._last_dispatch_at + self._channel_stagger)
+        return due
 
     def _run(self) -> None:
         while True:
@@ -1156,19 +1352,22 @@ class MailDispatcher:
                         self._cv.wait()
                         continue
                     now = self._clock()
-                    due_index = next(
-                        (i for i, m in enumerate(self._items) if m.next_attempt_at <= now), None
-                    )
-                    if due_index is not None:
-                        item = self._items.pop(due_index)
+                    due_entries = [
+                        (self._due_at(item, now), index)
+                        for index, item in enumerate(self._items)
+                    ]
+                    best_due, best_index = min(due_entries, key=lambda pair: (pair[0], pair[1]))
+                    if best_due <= now:
+                        item = self._items.pop(best_index)
                         closing_flush = False
                         break
-                    wait_for = max(0.0, min(m.next_attempt_at for m in self._items) - now)
-                    self._cv.wait(wait_for)
+                    self._cv.wait(max(0.0, best_due - now))
             if closing_flush:
                 self._flush_item(item)
             else:
                 self._deliver(item)
+                self._last_dispatch_channel = item.channel
+                self._last_dispatch_at = self._clock()
 
     def _deliver(self, item: OutgoingMail) -> None:
         attempts = self._initial_attempts if item.initial else 1
@@ -1272,7 +1471,14 @@ class InlineNotifier:
         self._logger = logger
         self._redact = redact
 
-    def submit(self, subject: str, text: str, html_body: str, kind: str = "提醒") -> None:
+    def submit(
+        self,
+        subject: str,
+        text: str,
+        html_body: str,
+        kind: str = "提醒",
+        channel: str = "",
+    ) -> None:
         try:
             self._send_func(subject, text, html_body)
         except Exception as exc:
@@ -1300,22 +1506,36 @@ class SignalProcessor:
         self._now_provider = now_provider
         self.dedupe = DedupeCache(settings.dedupe_seconds, clock=clock)
 
-    def handle_raw(self, raw: str) -> str:
+    def handle_raw(self, raw: str, channel: str = "") -> str:
         classification = parse_message(raw)
         kind = classification.kind
+        slot = self.settings.channel_slot(channel) if channel else None
+        slot_label = f"频道{slot} " if slot else ""
         if kind == KIND_HEARTBEAT:
             return "heartbeat"
         if kind == KIND_EXIT:
-            self._logger.info("收到收盘退出消息 exit，已忽略（监听器不执行任何交易）")
+            self._logger.info("%s收到收盘退出消息 exit，已忽略（监听器不执行任何交易）", slot_label)
             return "exit"
         if kind == KIND_BATCH and not self.settings.notify_batch:
-            self._logger.info("收到批量信号（%d 只），NOTIFY_BATCH 已关闭，跳过", len(classification.items))
+            self._logger.info(
+                "%s收到批量信号（%d 只），NOTIFY_BATCH 已关闭，跳过",
+                slot_label,
+                len(classification.items),
+            )
             return "skipped"
         if kind == KIND_UNKNOWN and not self.settings.notify_unknown:
-            self._logger.info("收到未识别消息（%s），NOTIFY_UNKNOWN 已关闭，跳过", classification.reason)
+            self._logger.info(
+                "%s收到未识别消息（%s），NOTIFY_UNKNOWN 已关闭，跳过",
+                slot_label,
+                classification.reason,
+            )
             return "skipped"
-        if self.dedupe.is_duplicate(classification.raw):
-            self._logger.info("跳过 %.1f 秒内重复的原始消息", self.settings.dedupe_seconds)
+        if self.dedupe.is_duplicate(classification.raw, channel):
+            self._logger.info(
+                "%s跳过 %.1f 秒内重复的原始消息（按频道独立去重）",
+                slot_label,
+                self.settings.dedupe_seconds,
+            )
             return "duplicate"
 
         kind_label = {
@@ -1325,31 +1545,68 @@ class SignalProcessor:
         }[kind]
         try:
             subject, text, html_body = render_signal(
-                self.settings, classification, self._now_provider()
+                self.settings, classification, self._now_provider(), channel=channel
             )
-            self.notifier.submit(subject, text, html_body, kind=kind_label)
+            self.notifier.submit(subject, text, html_body, kind=kind_label, channel=channel)
         except Exception as exc:
             self._logger.error(
-                "构造或提交提醒邮件失败（%s）：%s", kind_label, self.settings.redact(exc)
+                "%s构造或提交提醒邮件失败（%s）：%s",
+                slot_label,
+                kind_label,
+                self.settings.redact(exc),
             )
             return "error"
 
-        # 日志不写代码、策略、价格、原文，避免公开仓库日志泄漏信号
+        # 日志不写代码、策略、价格、原文、真实频道名，避免公开仓库日志泄漏
         if kind == KIND_SINGLE:
-            self._logger.info("收到单只开单信号，已提交提醒邮件（日志不记录具体标的）")
+            self._logger.info(
+                "%s收到单只开单信号，已提交提醒邮件（日志不记录具体标的）", slot_label
+            )
         elif kind == KIND_BATCH:
             self._logger.info(
-                "收到批量开单信号（共 %d 只），已提交提醒邮件（日志不记录具体标的）",
+                "%s收到批量开单信号（共 %d 只），已提交提醒邮件（日志不记录具体标的）",
+                slot_label,
                 len(classification.items),
             )
         else:
-            self._logger.info("收到未识别消息（%s），已按通用提醒提交", classification.reason)
+            self._logger.info(
+                "%s收到未识别消息（%s），已按通用提醒提交", slot_label, classification.reason
+            )
         return kind
 
 
 # ---------------------------------------------------------------------------
 # Redis 订阅与主流程
 # ---------------------------------------------------------------------------
+
+_OUTCOME_ATTRS = {
+    "heartbeat": "heartbeats",
+    "single": "single",
+    "batch": "batch",
+    "unknown": "unknown",
+    "duplicate": "duplicates",
+    "skipped": "skipped",
+    "error": "errors",
+    "exit": "exits",
+}
+
+
+@dataclass
+class ChannelStats:
+    heartbeats: int = 0
+    single: int = 0
+    batch: int = 0
+    unknown: int = 0
+    duplicates: int = 0
+    skipped: int = 0
+    errors: int = 0
+    exits: int = 0
+
+    def record(self, outcome: str) -> None:
+        attr = _OUTCOME_ATTRS.get(outcome)
+        if attr is not None:
+            setattr(self, attr, getattr(self, attr) + 1)
+
 
 @dataclass
 class ListenerStats:
@@ -1361,6 +1618,32 @@ class ListenerStats:
     skipped: int = 0
     errors: int = 0
     exits: int = 0
+    # 按频道序号（1 起）统计；不保存真实频道名，避免 repr/日志意外泄漏
+    channels: dict[int, ChannelStats] = field(default_factory=dict)
+
+    def record(self, slot: int, outcome: str) -> None:
+        attr = _OUTCOME_ATTRS.get(outcome)
+        if attr is None:
+            return
+        setattr(self, attr, getattr(self, attr) + 1)
+        if slot > 0:
+            channel_stats = self.channels.setdefault(slot, ChannelStats())
+            channel_stats.record(outcome)
+
+    def channel_stats(self, slot: int) -> ChannelStats:
+        return self.channels.get(slot, ChannelStats())
+
+
+def _format_channel_stats(stats: ListenerStats, settings: Settings) -> str:
+    parts: list[str] = []
+    for slot in range(1, len(settings.redis_channels) + 1):
+        item = stats.channel_stats(slot)
+        parts.append(
+            f"频道{slot}：心跳 {item.heartbeats}，单信号 {item.single} 封，"
+            f"批量 {item.batch} 封，未识别 {item.unknown} 封，重复 {item.duplicates} 条，"
+            f"跳过 {item.skipped} 条，错误 {item.errors} 次"
+        )
+    return "；".join(parts)
 
 
 def create_redis_client(settings: Settings) -> redis.Redis:
@@ -1417,11 +1700,48 @@ class SignalListener:
         self._receive_timeout = receive_timeout
         self._status_interval = status_interval
 
-    def _receive(self, pubsub: Any, end_at: float, stats: ListenerStats) -> None:
+    @staticmethod
+    def _text(value: Any) -> str:
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        if value is None:
+            return ""
+        return value if isinstance(value, str) else str(value)
+
+    def _handle_message(self, message: Mapping[str, Any], stats: ListenerStats) -> None:
+        channel = self._text(message.get("channel"))
+        slot = self.settings.channel_slot(channel)
+        if slot is None:
+            self._logger.warning("收到未订阅频道的消息，已忽略（频道名不写入日志）")
+            stats.record(0, "skipped")
+            return
+        content = self._text(message.get("data"))
+        try:
+            outcome = self._processor.handle_raw(content, channel)
+        except Exception as exc:
+            outcome = "error"
+            self._logger.error(
+                "处理频道%d消息异常，已跳过：%s", slot, self.settings.redact(exc)
+            )
+        stats.record(slot, outcome)
+
+    def _receive(
+        self,
+        pubsub: Any,
+        end_at: float,
+        stats: ListenerStats,
+        buffered: Iterable[Mapping[str, Any]] = (),
+    ) -> None:
         now = self._clock()
         last_seen = now
         ping_deadline: float | None = None
         next_status = now + self._status_interval
+        for message in buffered:
+            kind = message.get("type")
+            if kind == "unsubscribe":
+                raise redis.ConnectionError("订阅已被取消")
+            if kind == "message":
+                self._handle_message(message, stats)
         while True:
             now = self._clock()
             if now >= end_at:
@@ -1444,52 +1764,31 @@ class SignalListener:
                 if kind == "unsubscribe":
                     raise redis.ConnectionError("订阅已被取消")
                 if kind == "message":
-                    content = message.get("data")
-                    if isinstance(content, bytes):
-                        content = content.decode("utf-8", errors="replace")
-                    elif content is None:
-                        content = ""
-                    elif not isinstance(content, str):
-                        content = str(content)
-                    try:
-                        outcome = self._processor.handle_raw(content)
-                    except Exception as exc:
-                        outcome = "error"
-                        self._logger.error(
-                            "处理频道消息异常，已跳过：%s", self.settings.redact(exc)
-                        )
-                    if outcome == "heartbeat":
-                        stats.heartbeats += 1
-                    elif outcome == "single":
-                        stats.single += 1
-                    elif outcome == "batch":
-                        stats.batch += 1
-                    elif outcome == "unknown":
-                        stats.unknown += 1
-                    elif outcome == "duplicate":
-                        stats.duplicates += 1
-                    elif outcome == "skipped":
-                        stats.skipped += 1
-                    elif outcome == "exit":
-                        stats.exits += 1
-                    elif outcome == "error":
-                        stats.errors += 1
+                    self._handle_message(message, stats)
                 last_seen = now
                 ping_deadline = None
             if now >= next_status:
                 remaining = max(0.0, end_at - now)
                 self._logger.info(
                     "监听中：已收心跳 %d 次，单信号 %d 封，批量 %d 封，未识别 %d 封，"
-                    "重复跳过 %d 条，剩余约 %.0f 分钟",
+                    "重复跳过 %d 条，关闭/跳过 %d 条，剩余约 %.0f 分钟",
                     stats.heartbeats, stats.single, stats.batch, stats.unknown,
-                    stats.duplicates, remaining / 60.0,
+                    stats.duplicates, stats.skipped, remaining / 60.0,
                 )
+                per_channel = _format_channel_stats(stats, self.settings)
+                if per_channel:
+                    self._logger.info(
+                        "监听中分频道统计（不显示频道名）：%s", per_channel
+                    )
                 next_status = now + self._status_interval
 
     def run(self, duration_seconds: float) -> ListenerStats:
         stats = ListenerStats()
         if duration_seconds <= 0:
             return stats
+        channels = self.settings.redis_channels
+        if not channels:
+            raise ConfigError("未配置监听频道")
         end_at = self._clock() + duration_seconds
         failures = 0
         while self._clock() < end_at:
@@ -1497,28 +1796,44 @@ class SignalListener:
             try:
                 with self._redis_factory() as client:
                     with client.pubsub() as pubsub:
-                        pubsub.subscribe(self.settings.redis_channel)
-                        ack = pubsub.get_message(timeout=self._io_timeout)
-                        if self._clock() >= end_at:
-                            return stats
-                        if (
-                            not isinstance(ack, dict)
-                            or ack.get("type") != "subscribe"
-                            or ack.get("channel") != self.settings.redis_channel
-                        ):
+                        pubsub.subscribe(*channels)
+                        acked: set[str] = set()
+                        buffered: list[Mapping[str, Any]] = []
+                        handshake_deadline = self._clock() + self._io_timeout
+                        while len(acked) < len(channels):
+                            if self._clock() >= end_at:
+                                return stats
+                            remaining = handshake_deadline - self._clock()
+                            if remaining <= 0:
+                                break
+                            ack = pubsub.get_message(timeout=remaining)
+                            if self._clock() >= end_at:
+                                return stats
+                            if not isinstance(ack, dict):
+                                continue
+                            ack_kind = ack.get("type")
+                            ack_channel = self._text(ack.get("channel"))
+                            if ack_kind == "subscribe" and ack_channel in channels:
+                                acked.add(ack_channel)
+                            elif ack_kind == "unsubscribe":
+                                raise redis.ConnectionError("订阅已被取消")
+                            elif ack_kind == "message":
+                                buffered.append(ack)
+                        if len(acked) < len(channels):
                             raise redis.TimeoutError("未收到频道订阅确认")
                         started_at = self._clock()
                         if failures:
                             self._logger.info(
-                                "Redex 频道订阅已恢复（此前连续失败 %d 次；稳定运行 %.0f 秒后失败计数清零）",
-                                failures, self._stable_seconds,
+                                "Redex 频道订阅已恢复（共 %d 个频道；此前连续失败 %d 次；"
+                                "稳定运行 %.0f 秒后失败计数清零）",
+                                len(channels), failures, self._stable_seconds,
                             )
                         else:
                             self._logger.info(
-                                "已连接 Redex 并订阅频道（%s:%d）",
-                                self.settings.redis_host, self.settings.redis_port,
+                                "已连接 Redex 并订阅频道（%s:%d，共 %d 个，频道名不写入日志）",
+                                self.settings.redis_host, self.settings.redis_port, len(channels),
                             )
-                        self._receive(pubsub, end_at, stats)
+                        self._receive(pubsub, end_at, stats, buffered)
                         if started_at is not None and self._clock() - started_at >= self._stable_seconds:
                             # 本次连接稳定到截止时间，视为恢复
                             failures = 0
@@ -1548,7 +1863,9 @@ class SignalListener:
                             error_text,
                             self._now_provider(),
                         )
-                        self._notifier.submit(subject, text, html_body, kind="Redis 告警")
+                        self._notifier.submit(
+                            subject, text, html_body, kind="Redis 告警"
+                        )
                     except Exception as alert_exc:
                         self._logger.error(
                             "提交 Redis 告警邮件失败：%s", self.settings.redact(alert_exc)
@@ -1683,6 +2000,11 @@ def main(argv: list[str] | None = None) -> int:
         "启动监听：%s；预计截止北京时间 %s（约 %.1f 分钟）%s",
         mode_desc, end_text, duration / 60.0, "；演练模式，不发送真实邮件" if args.dry_run else "",
     )
+    LOG.info(
+        "已配置监听频道数：%d（频道名不写入日志）", len(settings.redis_channels)
+    )
+    if len(settings.redis_channels) < 2:
+        LOG.info("当前仅配置 1 个 Redis 频道；如需第二个频道，请配置 REDIS_CHANNEL_2")
     if args.dry_run:
         LOG.info("演练模式：不连接 SMTP；完整邮件内容会打印到日志（公开仓库的 Actions 日志将公开这些内容）")
         notifier: Any = InlineNotifier(DryRunSender(LOG).send, logger=LOG, redact=settings.redact)
@@ -1692,7 +2014,12 @@ def main(argv: list[str] | None = None) -> int:
             settings.smtp_host, settings.smtp_port, settings.smtp_security,
             len(settings.mail_to), len(settings.mail_cc),
         )
-        dispatcher = MailDispatcher(SmtpSender(settings).send, logger=LOG, redact=settings.redact)
+        dispatcher = MailDispatcher(
+            SmtpSender(settings).send,
+            logger=LOG,
+            redact=settings.redact,
+            channel_stagger_seconds=settings.channel_stagger_seconds,
+        )
         dispatcher.start()
         notifier = dispatcher
 
@@ -1734,6 +2061,9 @@ def main(argv: list[str] | None = None) -> int:
         stats.heartbeats, stats.single, stats.batch, stats.unknown,
         stats.duplicates, stats.skipped, stats.errors,
     )
+    per_channel_end = _format_channel_stats(stats, settings)
+    if per_channel_end:
+        LOG.info("监听结束分频道统计（不显示频道名）：%s", per_channel_end)
     return exit_code
 
 

@@ -16,11 +16,14 @@ on:
     # （实测 Runner 从触发到 Run notifier 开始约 30–60 秒，完整 setup 约 1–2 分钟）：
     #   上午：北京 08:05（UTC 00:05）、08:25（UTC 00:25）、08:50（UTC 00:50）
     #   下午：北京 12:05（UTC 04:05）、12:20（UTC 04:20）、12:45（UTC 04:45）
-    # 所有自动触发（cron-job.org 的 workflow_dispatch(window=morning|afternoon)
-    # 与本文件的 schedule）共用同一个 concurrency 组且不取消进行中的任务：
-    #   - 主触发正常运行时，备用触发/后续 schedule 排队等待，主任务 11:35/15:05 结束后才启动；
-    #     此时窗口已过，脚本立即以退出码 0 结束，不会重复发信。
-    #   - 主触发被跳过、延迟或提前失败时，后续备用触发会接管剩余时段。
+    # 自动触发按窗口分为上午/下午两个 concurrency 组，组内不取消进行中的任务：
+    #   - redex-signal-scheduled-morning：上午 window=morning 与上午 schedule
+    #   - redex-signal-scheduled-afternoon：下午 window=afternoon 与下午 schedule
+    # 同组内主触发正常运行时，备用触发/后续 schedule 只保留最新一条排队等待，主任务 11:35/15:05
+    # 结束后才启动；此时窗口已过，脚本立即以退出码 0 结束，不会重复发信。
+    # 按窗口拆组的原因：2026-12-25 实测 GitHub 上午 schedule 被延迟约 5.6–6.2 小时，在下午主任务
+    # 运行期间进入队列并取消了下午备用 run；拆组后延迟的上午事件不会再挤掉下午备用。
+    # 上午截止 11:35、下午最早 11:50 启动，两个窗口本身不重叠，同一时刻仍最多一个真实监听进程。
     - cron: '5 0 * * 1-5'
     - cron: '25 0 * * 1-5'
     - cron: '50 0 * * 1-5'
@@ -58,11 +61,17 @@ permissions:
   contents: read
 
 concurrency:
-  # 所有自动触发（cron-job.org 传入 window=morning/afternoon 的 workflow_dispatch
-  # 与本文件的 schedule）共用一个组，保证同一时段最多一个真实监听进程；
-  # window=none 的普通手动触发使用独立分组，新的手动运行会取消上一个手动运行，
-  # 不影响自动任务。
-  group: "redex-signal-${{ github.event_name == 'workflow_dispatch' && inputs.window != 'morning' && inputs.window != 'afternoon' && 'manual' || 'scheduled' }}"
+  # 自动触发按上午/下午拆组，保证同一窗口最多一个真实监听进程，且延迟的上午 schedule
+  # 不会取消下午备用队列；window=none 的普通手动触发使用独立 manual 组，
+  # 新的手动运行会取消上一个手动运行，不影响自动任务。
+  group: >-
+    redex-signal-${{
+    github.event_name == 'workflow_dispatch' && inputs.window == 'morning' && 'scheduled-morning'
+    || github.event_name == 'workflow_dispatch' && inputs.window == 'afternoon' && 'scheduled-afternoon'
+    || github.event_name == 'schedule' && (github.event.schedule == '5 4 * * 1-5' || github.event.schedule == '20 4 * * 1-5' || github.event.schedule == '45 4 * * 1-5') && 'scheduled-afternoon'
+    || github.event_name == 'schedule' && 'scheduled-morning'
+    || 'manual'
+    }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.window != 'morning' && inputs.window != 'afternoon' }}
 
 jobs:
@@ -102,6 +111,7 @@ jobs:
           REDIS_PORT: ${{ secrets.REDIS_PORT }}
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
           REDIS_CHANNEL: ${{ secrets.REDIS_CHANNEL }}
+          REDIS_CHANNEL_2: ${{ secrets.REDIS_CHANNEL_2 }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_SECURITY: ${{ secrets.SMTP_SECURITY }}
@@ -116,6 +126,7 @@ jobs:
           NOTIFY_STARTUP: ${{ secrets.NOTIFY_STARTUP }}
           DEDUPE_SECONDS: ${{ secrets.DEDUPE_SECONDS }}
           REDIS_ALERT_AFTER: ${{ secrets.REDIS_ALERT_AFTER }}
+          CHANNEL_STAGGER_SECONDS: ${{ secrets.CHANNEL_STAGGER_SECONDS }}
         run: |
           set -euo pipefail
           args=()
