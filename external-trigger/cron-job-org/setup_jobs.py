@@ -7,7 +7,8 @@
     python setup_jobs.py
 
 脚本是幂等的：按任务标题查找，存在则 PATCH 更新，不存在则 PUT 创建；
-每次写入后用 GET /jobs/<id> 回读校验 enabled 与通知字段。
+每次写入后用 GET /jobs/<id> 回读校验 enabled、通知字段、URL、请求方法、
+时间表、请求体与请求头（含 Authorization，但不打印其值）。
 不会打印 API key、GitHub PAT 或请求头内容。
 
 注意：cron-job.org REST API 只能设置任务级通知开关与 mode，无法创建、列出或确认
@@ -90,36 +91,115 @@ def notification_payload() -> dict[str, Any]:
     return dict(NOTIFICATION_SETTINGS)
 
 
-def _notification_value_matches(actual: Any, expected: Any) -> bool:
+def _value_matches(actual: Any, expected: Any) -> bool:
     if isinstance(expected, bool):
         return actual is expected
     if isinstance(expected, int):
         return isinstance(actual, int) and not isinstance(actual, bool) and actual == expected
+    if isinstance(expected, list):
+        return (
+            isinstance(actual, list)
+            and len(actual) == len(expected)
+            and all(_value_matches(a, e) for a, e in zip(actual, expected))
+        )
+    if isinstance(expected, str):
+        return isinstance(actual, str) and actual == expected
     return actual == expected
 
 
-def verify_job_details(details: Any, title: str, folder_id: int) -> list[str]:
-    """回读校验任务是否启用且通知字段符合预期；返回问题列表（不包含凭据）。"""
+_MISSING = object()
+
+
+def _header_value(headers: dict[Any, Any], name: str) -> Any:
+    """按 HTTP 头名大小写不敏感取值；缺失或重复同名头都返回 _MISSING。"""
+    found: Any = _MISSING
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == name.lower():
+            if found is not _MISSING:
+                return _MISSING
+            found = value
+    return found
+
+
+def verify_job_details(
+    details: Any,
+    title: str,
+    hour: int,
+    minute: int,
+    window: str,
+    folder_id: int,
+    token: str,
+) -> list[str]:
+    """回读校验任务启用、通知、请求与时间表是否符合预期；返回问题列表（不包含凭据）。"""
     if not isinstance(details, dict) or not details:
         return ["jobDetails missing or invalid"]
+    expected = job_payload(title, hour, minute, window, folder_id, token)["job"]
     problems: list[str] = []
     if details.get("enabled") is not True:
         problems.append("enabled is not true")
     if details.get("title") != title:
         problems.append("title mismatch")
-    if details.get("folderId") != folder_id:
+    if not _value_matches(details.get("folderId"), folder_id):
         problems.append("folderId mismatch")
+    if details.get("url") != expected["url"]:
+        problems.append("url mismatch")
+    for key in ("requestMethod", "requestTimeout", "saveResponses", "redirectSuccess"):
+        if not _value_matches(details.get(key), expected[key]):
+            problems.append(f"{key}={details.get(key)!r} (expected {expected[key]!r})")
+
+    auth = details.get("auth")
+    if not isinstance(auth, dict) or auth.get("enable") is not False:
+        problems.append("auth.enable is not false")
+
     notification = details.get("notification")
     if not isinstance(notification, dict):
         problems.append("notification missing")
+    else:
+        for key, expected_value in NOTIFICATION_SETTINGS.items():
+            if key not in notification:
+                problems.append(f"notification.{key} is missing (expected {expected_value!r})")
+                continue
+            actual = notification[key]
+            if not _value_matches(actual, expected_value):
+                problems.append(f"notification.{key}={actual!r} (expected {expected_value!r})")
+
+    schedule = details.get("schedule")
+    if not isinstance(schedule, dict):
+        problems.append("schedule missing")
+    else:
+        for key, expected_value in expected["schedule"].items():
+            if key not in schedule:
+                problems.append(f"schedule.{key} is missing (expected {expected_value!r})")
+                continue
+            actual = schedule[key]
+            if not _value_matches(actual, expected_value):
+                problems.append(f"schedule.{key}={actual!r} (expected {expected_value!r})")
+
+    extended = details.get("extendedData")
+    if not isinstance(extended, dict):
+        problems.append("extendedData missing")
         return problems
-    for key, expected in NOTIFICATION_SETTINGS.items():
-        if key not in notification:
-            problems.append(f"notification.{key} is missing (expected {expected!r})")
-            continue
-        actual = notification[key]
-        if not _notification_value_matches(actual, expected):
-            problems.append(f"notification.{key}={actual!r} (expected {expected!r})")
+    headers = extended.get("headers")
+    if not isinstance(headers, dict):
+        problems.append("extendedData.headers missing")
+    else:
+        for header_name, expected_value in expected["extendedData"]["headers"].items():
+            actual = _header_value(headers, header_name)
+            if actual is _MISSING:
+                problems.append(f"extendedData.headers.{header_name} missing or duplicated")
+            elif not isinstance(actual, str) or actual != expected_value:
+                # 不输出实际请求头值，避免把 Authorization 中的 PAT 写进日志。
+                problems.append(f"extendedData.headers.{header_name} mismatch")
+    expected_body = json.loads(expected["extendedData"]["body"])
+    raw_body = extended.get("body")
+    body_matches = False
+    if isinstance(raw_body, str):
+        try:
+            body_matches = json.loads(raw_body) == expected_body
+        except (TypeError, ValueError):
+            body_matches = False
+    if not body_matches:
+        problems.append("extendedData.body mismatch (expected ref=main and window input)")
     return problems
 
 
@@ -178,11 +258,35 @@ def main() -> int:
         print("missing env GH_PAT", file=sys.stderr)
         return 2
 
-    folder_id = ensure_folder(api_key)
-    existing = {
-        job.get("title"): int(job["jobId"])
-        for job in api(api_key, "GET", "/jobs").get("jobs", [])
-    }
+    try:
+        folder_id = ensure_folder(api_key)
+        jobs_payload = api(api_key, "GET", "/jobs")
+    except Exception as exc:
+        print(f"cron-job.org setup failed before updating jobs: {exc}", file=sys.stderr)
+        return 1
+    if jobs_payload.get("someFailed") is True:
+        print(
+            "GET /jobs reported someFailed=true (list may be incomplete); "
+            "refusing to update to avoid creating duplicate jobs",
+            file=sys.stderr,
+        )
+        return 1
+    managed_titles = {title for title, *_ in JOBS}
+    by_title: dict[str, list[int]] = {}
+    for job in jobs_payload.get("jobs", []):
+        title = job.get("title")
+        if isinstance(title, str) and title in managed_titles:
+            by_title.setdefault(title, []).append(int(job["jobId"]))
+    duplicates = {title: ids for title, ids in by_title.items() if len(ids) > 1}
+    if duplicates:
+        summary = ", ".join(f"{title!r}: {ids}" for title, ids in sorted(duplicates.items()))
+        print(
+            f"duplicate managed jobs found ({summary}); refusing to update; "
+            "delete the duplicate jobs in the cron-job.org console first",
+            file=sys.stderr,
+        )
+        return 1
+    existing = {title: ids[0] for title, ids in by_title.items()}
     failed: list[str] = []
     for title, hour, minute, window in JOBS:
         payload = job_payload(title, hour, minute, window, folder_id, token)
@@ -198,7 +302,9 @@ def main() -> int:
         time.sleep(1.2 if action == "created" else 0.5)
         try:
             details = api(api_key, "GET", f"/jobs/{job_id}").get("jobDetails")
-            problems = verify_job_details(details, title, folder_id)
+            problems = verify_job_details(
+                details, title, hour, minute, window, folder_id, token
+            )
         except Exception as exc:
             problems = [f"GET /jobs/{job_id} failed: {exc}"]
         if problems:
@@ -210,7 +316,7 @@ def main() -> int:
         else:
             print(
                 f"verified jobId={job_id}: enabled=true, notification mode=1, "
-                "onFailure=true, onSuccess=true, onDisable=true"
+                "onFailure=true, onSuccess=true, onDisable=true, request+schedule match"
             )
     print(
         "IMPORTANT: REST API cannot create/list/verify notification channels. "
@@ -225,7 +331,10 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print("done; all 4 jobs verified (enabled + notification flags + mode=1)")
+    print(
+        "done; all 4 jobs verified "
+        "(enabled + notification flags + mode=1 + request/schedule/header/body)"
+    )
     return 0
 
 

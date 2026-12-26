@@ -21,14 +21,17 @@ GH_PAT = "ghp_test_pat_secret"
 SECRETS = (CJO_KEY, GH_PAT)
 
 
-def valid_details(title, folder_id=7):
-    return {
-        "jobId": 101,
-        "enabled": True,
-        "title": title,
-        "folderId": folder_id,
-        "notification": dict(setup_jobs.NOTIFICATION_SETTINGS),
-    }
+def valid_details(
+    title, folder_id=7, *, hour=8, minute=0, window="morning", token=GH_PAT
+):
+    job = setup_jobs.job_payload(title, hour, minute, window, folder_id, token)["job"]
+    return {"jobId": 101, **job}
+
+
+def verify(details, title, folder_id=7, *, hour=8, minute=0, window="morning"):
+    return setup_jobs.verify_job_details(
+        details, title, hour, minute, window, folder_id, GH_PAT
+    )
 
 
 class FakeCronApi:
@@ -42,7 +45,9 @@ class FakeCronApi:
         folder_id=7,
         override_details=None,
         readback_error_for=None,
+        some_failed=False,
     ):
+        self.some_failed = some_failed
         self.folder_id = folder_id
         self.folders = (
             {folder_id: {"folderId": folder_id, "title": setup_jobs.FOLDER_TITLE}}
@@ -78,7 +83,8 @@ class FakeCronApi:
                 "jobs": [
                     {"jobId": job_id, "title": job["title"]}
                     for job_id, job in self.jobs.items()
-                ]
+                ],
+                "someFailed": self.some_failed,
             }
         if method == "PUT" and path == "/jobs":
             job_id = self.next_job_id
@@ -180,31 +186,41 @@ class NotificationPayloadTests(unittest.TestCase):
 
 
 class VerifyJobDetailsTests(unittest.TestCase):
+    def setUp(self):
+        self.title = setup_jobs.JOBS[0][0]
+
     def test_valid_details_accepted(self):
-        title = setup_jobs.JOBS[0][0]
-        details = valid_details(title, folder_id=7)
-        self.assertEqual(setup_jobs.verify_job_details(details, title, 7), [])
+        details = valid_details(self.title, folder_id=7)
+        self.assertEqual(verify(details, self.title, 7), [])
 
         # API 返回额外字段（如 selectedChannels 为空）不影响校验
         details["notification"]["selectedChannels"] = []
-        details["url"] = setup_jobs.GH_DISPATCH_URL
-        self.assertEqual(setup_jobs.verify_job_details(details, title, 7), [])
+        details["nextExecution"] = 123
+        self.assertEqual(verify(details, self.title, 7), [])
+
+        # 请求头名按大小写不敏感匹配；请求体按 JSON 语义比较（键顺序无关）
+        details["extendedData"]["headers"]["authorization"] = details[
+            "extendedData"
+        ]["headers"].pop("Authorization")
+        details["extendedData"]["body"] = json.dumps(
+            {"inputs": {"window": "morning"}, "ref": "main"}
+        )
+        self.assertEqual(verify(details, self.title, 7), [])
 
     def test_missing_or_invalid_details(self):
         for details in (None, {}, [], "bad", 1):
             with self.subTest(details=details):
                 self.assertEqual(
-                    setup_jobs.verify_job_details(details, "title", 7),
+                    verify(details, "title", 7),
                     ["jobDetails missing or invalid"],
                 )
 
     def test_mismatched_fields_reported(self):
-        title = setup_jobs.JOBS[0][0]
-        details = valid_details(title, folder_id=7)
+        details = valid_details(self.title, folder_id=7)
         details["enabled"] = False
         details["title"] = "other title"
         details["folderId"] = 99
-        problems = setup_jobs.verify_job_details(details, title, 7)
+        problems = verify(details, self.title, 7)
         self.assertEqual(
             problems,
             ["enabled is not true", "title mismatch", "folderId mismatch"],
@@ -212,26 +228,139 @@ class VerifyJobDetailsTests(unittest.TestCase):
 
         for enabled in (None, 1, "true", 0):
             with self.subTest(enabled=enabled):
-                details = valid_details(title, folder_id=7)
+                details = valid_details(self.title, folder_id=7)
                 details["enabled"] = enabled
+                self.assertEqual(verify(details, self.title, 7), ["enabled is not true"])
+
+        for folder_id in (None, True, "7", 0):
+            with self.subTest(folder_id=folder_id):
+                details = valid_details(self.title, folder_id=7)
+                details["folderId"] = folder_id
+                self.assertEqual(verify(details, self.title, 7), ["folderId mismatch"])
+
+    def test_request_fields_and_auth_verified(self):
+        cases = [
+            ("url", "https://example.invalid/dispatch", "url mismatch"),
+            ("requestMethod", 0, "requestMethod=0 (expected 1)"),
+            ("requestMethod", True, "requestMethod=True (expected 1)"),
+            ("requestTimeout", 60, "requestTimeout=60 (expected 30)"),
+            ("requestTimeout", "30", "requestTimeout='30' (expected 30)"),
+            ("saveResponses", False, "saveResponses=False (expected True)"),
+            ("redirectSuccess", True, "redirectSuccess=True (expected False)"),
+        ]
+        for key, value, expected_problem in cases:
+            with self.subTest(key=key, value=value):
+                details = valid_details(self.title)
+                details[key] = value
+                self.assertEqual(verify(details, self.title), [expected_problem])
+
+        details = valid_details(self.title)
+        del details["url"]
+        self.assertEqual(verify(details, self.title), ["url mismatch"])
+
+        for auth in (None, "bad", {"enable": True, "user": "", "password": ""}):
+            with self.subTest(auth=auth):
+                details = valid_details(self.title)
+                details["auth"] = auth
+                self.assertEqual(verify(details, self.title), ["auth.enable is not false"])
+
+    def test_schedule_verified(self):
+        cases = [
+            ("timezone", "UTC", "schedule.timezone='UTC' (expected 'Asia/Shanghai')"),
+            ("expiresAt", 1, "schedule.expiresAt=1 (expected 0)"),
+            ("hours", [9], "schedule.hours=[9] (expected [8])"),
+            ("hours", [True], "schedule.hours=[True] (expected [8])"),
+            ("minutes", [15], "schedule.minutes=[15] (expected [0])"),
+            ("mdays", [1], "schedule.mdays=[1] (expected [-1])"),
+            ("months", [12], "schedule.months=[12] (expected [-1])"),
+            (
+                "wdays",
+                [1, 2, 3, 4],
+                "schedule.wdays=[1, 2, 3, 4] (expected [1, 2, 3, 4, 5])",
+            ),
+        ]
+        for key, value, expected_problem in cases:
+            with self.subTest(key=key, value=value):
+                details = valid_details(self.title)
+                details["schedule"][key] = value
+                self.assertEqual(verify(details, self.title), [expected_problem])
+
+        details = valid_details(self.title)
+        del details["schedule"]["hours"]
+        self.assertEqual(
+            verify(details, self.title),
+            ["schedule.hours is missing (expected [8])"],
+        )
+        for schedule in (None, "bad", []):
+            with self.subTest(schedule=schedule):
+                details = valid_details(self.title)
+                details["schedule"] = schedule
+                self.assertEqual(verify(details, self.title), ["schedule missing"])
+
+    def test_extended_data_headers_and_body_verified_without_leaking_pat(self):
+        for extended in (None, "bad", []):
+            with self.subTest(extended=extended):
+                details = valid_details(self.title)
+                details["extendedData"] = extended
+                self.assertEqual(verify(details, self.title), ["extendedData missing"])
+
+        details = valid_details(self.title)
+        details["extendedData"]["headers"] = None
+        self.assertEqual(verify(details, self.title), ["extendedData.headers missing"])
+
+        wrong_fake_pat = "ghp_should_never_appear_in_problems"
+        details = valid_details(self.title)
+        details["extendedData"]["headers"]["Authorization"] = f"Bearer {wrong_fake_pat}"
+        problems = verify(details, self.title)
+        self.assertEqual(problems, ["extendedData.headers.Authorization mismatch"])
+        self.assertNotIn(wrong_fake_pat, repr(problems))
+
+        details = valid_details(self.title)
+        del details["extendedData"]["headers"]["Authorization"]
+        self.assertEqual(
+            verify(details, self.title),
+            ["extendedData.headers.Authorization missing or duplicated"],
+        )
+
+        details = valid_details(self.title)
+        headers = details["extendedData"]["headers"]
+        headers["authorization"] = headers["Authorization"]
+        self.assertEqual(
+            verify(details, self.title),
+            ["extendedData.headers.Authorization missing or duplicated"],
+        )
+
+        details = valid_details(self.title)
+        details["extendedData"]["headers"]["Accept"] = "application/json"
+        self.assertEqual(
+            verify(details, self.title),
+            ["extendedData.headers.Accept mismatch"],
+        )
+
+        for body in (
+            "",
+            "not json",
+            json.dumps({"ref": "dev", "inputs": {"window": "morning"}}),
+            json.dumps({"ref": "main", "inputs": {"window": "afternoon"}}),
+            json.dumps({"ref": "main", "inputs": {"window": "morning"}, "extra": 1}),
+            None,
+        ):
+            with self.subTest(body=body):
+                details = valid_details(self.title)
+                details["extendedData"]["body"] = body
                 self.assertEqual(
-                    setup_jobs.verify_job_details(details, title, 7),
-                    ["enabled is not true"],
+                    verify(details, self.title),
+                    ["extendedData.body mismatch (expected ref=main and window input)"],
                 )
 
     def test_missing_notification(self):
-        title = setup_jobs.JOBS[0][0]
         for notification in (None, "bad", []):
             with self.subTest(notification=notification):
-                details = valid_details(title, folder_id=7)
+                details = valid_details(self.title)
                 details["notification"] = notification
-                self.assertEqual(
-                    setup_jobs.verify_job_details(details, title, 7),
-                    ["notification missing"],
-                )
+                self.assertEqual(verify(details, self.title), ["notification missing"])
 
     def test_notification_mismatches_and_strict_types(self):
-        title = setup_jobs.JOBS[0][0]
         cases = [
             ("onFailure", False, "notification.onFailure=False (expected True)"),
             ("onFailure", 1, "notification.onFailure=1 (expected True)"),
@@ -248,17 +377,14 @@ class VerifyJobDetailsTests(unittest.TestCase):
         ]
         for key, value, expected_problem in cases:
             with self.subTest(key=key, value=value):
-                details = valid_details(title, folder_id=7)
+                details = valid_details(self.title)
                 details["notification"][key] = value
-                self.assertEqual(
-                    setup_jobs.verify_job_details(details, title, 7),
-                    [expected_problem],
-                )
+                self.assertEqual(verify(details, self.title), [expected_problem])
 
-        details = valid_details(title, folder_id=7)
+        details = valid_details(self.title)
         del details["notification"]["mode"]
         self.assertEqual(
-            setup_jobs.verify_job_details(details, title, 7),
+            verify(details, self.title),
             ["notification.mode is missing (expected 1)"],
         )
 
@@ -404,6 +530,55 @@ class MainTests(unittest.TestCase):
         self.assertIn("GET /jobs/103 failed: HTTP 500: server error", err)
         self.assertIn("done with verification failures: jobId=102, jobId=103", err)
         self.assertIn("IMPORTANT: REST API cannot create/list/verify notification channels", out)
+        for secret in SECRETS:
+            self.assertNotIn(secret, out + err)
+
+    def test_initial_api_failure_returns_one_without_traceback(self):
+        fake = mock.Mock(side_effect=RuntimeError("HTTP 429 quota exceeded"))
+        env = {"CJO_API_KEY": CJO_KEY, "GH_PAT": GH_PAT}
+        code, out, err, fake_time = self.run_main(fake, env)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(fake.call_count, 1)
+        self.assertIn("setup failed before updating jobs", err)
+        self.assertIn("HTTP 429", err)
+        fake_time.sleep.assert_not_called()
+        for secret in SECRETS:
+            self.assertNotIn(secret, err)
+
+    def test_jobs_list_some_failed_refuses_to_modify(self):
+        titles = [title for title, *_ in setup_jobs.JOBS]
+        fake = FakeCronApi(existing_titles=titles, some_failed=True)
+        env = {"CJO_API_KEY": CJO_KEY, "GH_PAT": GH_PAT}
+        code, out, err, fake_time = self.run_main(fake, env)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(fake.calls, [("GET", "/folders", None), ("GET", "/jobs", None)])
+        self.assertIn("someFailed=true", err)
+        self.assertIn("refusing to update", err)
+        self.assertNotIn("done;", out)
+        fake_time.sleep.assert_not_called()
+        for secret in SECRETS:
+            self.assertNotIn(secret, out + err)
+
+    def test_duplicate_managed_job_titles_refuse_to_modify(self):
+        titles = [title for title, *_ in setup_jobs.JOBS]
+        duplicate_title = titles[1]
+        fake = FakeCronApi(existing_titles=[titles[0], duplicate_title, duplicate_title])
+        env = {"CJO_API_KEY": CJO_KEY, "GH_PAT": GH_PAT}
+        code, out, err, fake_time = self.run_main(fake, env)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(fake.calls, [("GET", "/folders", None), ("GET", "/jobs", None)])
+        self.assertIn("duplicate managed jobs found", err)
+        self.assertIn(repr(duplicate_title), err)
+        self.assertIn("[102, 103]", err)
+        self.assertIn("delete the duplicate jobs", err)
+        self.assertNotIn("done;", out)
+        fake_time.sleep.assert_not_called()
         for secret in SECRETS:
             self.assertNotIn(secret, out + err)
 

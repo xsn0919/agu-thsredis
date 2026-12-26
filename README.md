@@ -57,7 +57,7 @@ trigger_guard.py                         GitHub schedule 后备运行前的 cron
 requirements.txt                         固定 redis==8.2.1
 .env.example                             本地配置模板（复制为 .env，不要提交）
 .gitignore                               忽略 .env、缓存等
-tests/                                   118 项单元测试（无需真实 Redis/SMTP）
+tests/                                   124 项单元测试（无需真实 Redis/SMTP）
 README.md
 ```
 
@@ -171,7 +171,7 @@ cron-job.org 免费账户下建有文件夹 `Redex 开单信号提醒`，4 个�
 - GitHub 返回 `204 No Content` 表示已受理；cron-job.org 执行历史中应看到 `status=1`、`HTTP 204`。
 - 任务级通知设置为 `onFailure=true`、`onFailureCount=1`、`onSuccess=true`（仅在故障后恢复成功时通知）、`onDisable=true`、`mode=1`（所有通知渠道）；cron-job.org 控制台 `Settings → Notification channels` 必须已添加并确认邮箱渠道（或启用账户内置邮箱），否则 cron-job.org 自己不会发出邮件（见 4.5）。
 
-配置脚本和更详细的说明见 [`external-trigger/cron-job-org/`](external-trigger/cron-job-org/README.md)。轮换 GitHub PAT 后，设置 `CJO_API_KEY` 与 `GH_PAT` 环境变量并运行 `python external-trigger/cron-job-org/setup_jobs.py`，即可按标题幂等更新 4 个任务；脚本每次写入后 GET `/jobs/<id>` 回读校验 `enabled` 与通知字段，任一不符会打印 `verification FAILED` 并返回 1（脚本只依赖标准库，不打印密钥；REST API 不能创建或确认邮箱通知渠道）。
+配置脚本和更详细的说明见 [`external-trigger/cron-job-org/`](external-trigger/cron-job-org/README.md)。轮换 GitHub PAT 后，设置 `CJO_API_KEY` 与 `GH_PAT` 环境变量并运行 `python external-trigger/cron-job-org/setup_jobs.py`，即可按标题幂等更新 4 个任务；脚本每次写入后 GET `/jobs/<id>` 回读校验 `enabled`、通知字段、URL、请求方法/超时、时间表、请求体与请求头（含 `Authorization`，只报字段名不输出请求头值）；写入前若 `GET /jobs` 返回 `someFailed=true` 或发现同名重复管理任务会拒绝修改并返回 1，避免误建重复任务。任一校验不符会打印 `verification FAILED` 并返回 1（脚本只依赖标准库，不打印密钥；REST API 不能创建或确认邮箱通知渠道）。
 
 #### 4.2 后备：GitHub Actions schedule（6 条 cron）
 
@@ -221,7 +221,7 @@ cron-job.org 免费账户下建有文件夹 `Redex 开单信号提醒`，4 个�
 | --- | --- | --- | --- |
 | ① cron-job.org 任务通知 | 任务请求失败/超时（`onFailure`，连续 1 次）、任务被自动停用（`onDisable`）、故障后恢复（`onSuccess`） | cron-job.org 平台邮件（主题和模板由平台生成） | 必须在 cron-job.org 控制台 `Settings → Notification channels` 添加并确认邮箱渠道（或启用内置账户邮箱），并确认账户邮箱未被停用；REST API 只能设任务级开关与 `mode`，无法管理渠道。若 GitHub 已返回 204 但随后 Actions 运行失败，cron-job.org 认为请求成功，不会发此通知；`onSuccess` 也只表示“故障后恢复成功”，不是每次成功都通知。 |
 | ② GitHub Actions 自动运行失败告警 | `schedule` 或 `window=morning/afternoon` 的自动运行中任一步骤失败（含单元测试、依赖安装、订阅脚本等） | `notify_listener.py --failure-alert` 通过现有 SMTP 发信：`[开单信号] 自动运行失败告警（上午窗口）` / `（下午窗口）` / `（自动窗口，时段未识别）` | 普通手动运行（`window=none`）与 `test_mail` 不发送。失败告警步骤只注入 SMTP/MAIL 配置，不注入 Redis/心跳；`notify_listener.py` 对 redis 采用可选导入，`pip install` 失败时仍可发信。边界：checkout 失败导致脚本不存在、找不到 Python、或 SMTP 自身故障/额度问题时可能收不到；运行被取消或超时不会进入失败步骤。 |
-| ③ schedule 后备运行前触发审计 `trigger_guard.py` | GitHub schedule 实际开始运行后，发现北京时间当天同窗口没有任何 `workflow_dispatch` 运行，或只有失败/取消/超时等不健康运行 | `trigger_guard.py` 通过同一 SMTP 发信：`[开单信号] cron-job.org 主触发异常（上午窗口/下午窗口）` 或 `[开单信号] cron-job.org 触发的运行异常（上午窗口/下午窗口）` | 仅在 schedule 事件运行，需要 workflow 的 `permissions: actions: read`（使用自动注入的 `github.token` 查询 Actions API，不新增 Secret）。检查或发信失败只写脱敏日志并返回非零，步骤 `continue-on-error: true`，不阻断备用监听，也不会误触发第 ② 层。边界：只有 GitHub schedule 真的运行才会审计（若 schedule 被延迟/跳过，靠第 ④ 层）；同一窗口当天最多 3 条 schedule，主触发缺失时同窗口后备可能各发一封（1–3 封重复告警）；手动选择 `window=morning/afternoon` 的运行也会被算作当天同窗口 dispatch。 |
+| ③ schedule 后备运行前触发审计 `trigger_guard.py` | GitHub schedule 实际开始运行后，发现北京时间当天同窗口没有任何 `workflow_dispatch` 运行，或只有失败/取消/超时等不健康运行 | `trigger_guard.py` 通过同一 SMTP 发信：`[开单信号] cron-job.org 主触发异常（上午窗口/下午窗口）` 或 `[开单信号] cron-job.org 触发的运行异常（上午窗口/下午窗口）` | 仅在 schedule 事件运行，需要 workflow 的 `permissions: actions: read`（使用自动注入的 `github.token` 查询 Actions API，不新增 Secret）。检查或发信失败只写脱敏日志并返回非零，步骤 `continue-on-error: true`，不阻断备用监听，也不会误触发第 ② 层。边界：只有 GitHub schedule 真的运行才会审计（若 schedule 被延迟/跳过，靠第 ④ 层）；同一窗口当天最多 3 条 schedule，主触发缺失时同窗口后备可能各发一封（1–3 封重复告警）；若第一条 schedule 已接管并监听，窗口截止后排队启动的后续 schedule 仍可能因查不到 `workflow_dispatch` 再发一封“截止已过、可能漏信号”的重复告警（实际已由前一条 schedule 覆盖），需结合首封告警时间与 Actions 运行记录判断；手动选择 `window=morning/afternoon` 的运行也会被算作当天同窗口 dispatch。 |
 | ④ healthchecks.io 外部心跳（可选，建议） | 自动窗口在计划时间 + Grace Time 内没有收到“首次成功订阅”ping（例如 cron-job.org 完全未触发、workflow 未启动、Runner 排队超时、订阅一直失败） | healthchecks.io 邮件告警（需在 healthchecks.io 启用 Email 集成） | 需手动创建两个 Check，并把 Ping URL 配到 Repository Secrets `HEARTBEAT_MORNING_URL` / `HEARTBEAT_AFTERNOON_URL`。仅在自动窗口非 `--dry-run` 且首次完整订阅（所有已配置频道均收到 subscribe ACK）后 GET ping 一次；ping 失败只写告警日志，不影响监听。 |
 
 ②③ 的运维告警邮件使用独立文案：只说明“检测到自动触发或运行异常”，**不包含**“监听频道收到了原始开单信号”的话术，也不含真实频道名。由于 ②③ 与信号邮件共用 SMTP 配置，SMTP 故障时 ②③ 本身也可能发不出去；cron-job.org 完全未触发或 GitHub schedule 被跳过时 ①③ 都无从触发，④ 是独立于 GitHub/cron-job.org 的死手开关。
@@ -237,10 +237,10 @@ cron-job.org 免费账户下建有文件夹 `Redex 开单信号提醒`，4 个�
 **healthchecks.io 配置步骤（可选，建议）**
 
 1. 注册/登录 healthchecks.io（免费 Hobbyist 计划足够），验证账户邮箱，并在 `Integrations` 中启用 Email，确保告警能发出。
-2. 创建两个 **Cron** 类型的 Check，时区都选 `Asia/Shanghai`、Grace Time 建议 20 分钟（可放宽到 25–30 分钟，仍早于 09:15 / 13:01 开盘）：
-   - 上午：Cron `0 8 * * 1-5`（对应 08:00 主触发，实际 ping 通常在 08:01 前后；主触发失败由 08:15 备用接管时约 08:16 前后，仍在 20 分钟宽限内）。
-   - 下午：Cron `50 11 * * 1-5`（对应 11:50 主触发，实际 ping 通常在 11:51 前后；12:00 备用约 12:01 前后）。
-   - healthchecks.io 的 Cron 检查只接受“计划时间或之后”的 ping：早于计划时间的 ping 不计入本次窗口，所以计划时间不能晚于实际订阅时间（例如不要把上午设为 08:15，否则 08:01 的主触发 ping 会被忽略并在 08:35 左右误报）。
+2. 创建两个 **Cron** 类型的 Check，时区都选 `Asia/Shanghai`、Grace Time 建议 25–30 分钟（最长仍早于 09:15 / 13:01 开盘；上午 08:15 备用接管时实际 ping 约 08:16–08:18，20 分钟偏紧）：
+   - 上午：Cron `0 8 * * 1-5`（对应 08:00 主触发，实际 ping 通常约 08:01–08:03；主触发失败由 08:15 备用接管时约 08:16–08:18；Grace 30 分钟到 08:30 截止，早于 09:15）。
+   - 下午：Cron `50 11 * * 1-5`（对应 11:50 主触发，实际 ping 通常约 11:51–11:53；12:00 备用约 12:01–12:03；Grace 30 分钟到 12:20 截止，早于 13:01）。
+   - healthchecks.io 的 Cron 检查只接受“计划时间或之后”的 ping：早于计划时间的 ping 不计入本次窗口，所以计划时间不能晚于实际订阅时间（例如不要把上午设为 08:15，否则 08:01 的主触发 ping 会被忽略，并在 08:15 + Grace Time 后误报）。
 3. 分别复制两个 Check 的 Ping URL（含 token），在仓库 `Settings → Secrets and variables → Actions` 新建 Repository Secrets：`HEARTBEAT_MORNING_URL`、`HEARTBEAT_AFTERNOON_URL`。URL 属于敏感凭据，不要写进仓库、README、日志或聊天。
 4. 验证：不要为了测试在交易时段手动运行 `window=morning/afternoon`（会与自动任务同组并真实监听）。可在下一个交易日自动窗口查看日志出现“运行心跳：已配置/已上报”且 healthchecks 收到 Ping；或先创建一个临时 Check 验证整个配置流程。
 5. 未配置 Secrets 时日志显示“运行心跳：未配置（不发送外部心跳）”，不产生 ping。
@@ -334,9 +334,10 @@ Linux/macOS 下 `pip install -r requirements.txt` 与 `python3` 即可；`requir
 - **单封邮件内容**：不做截断；异常超长的消息可能被 SMTP 服务商拒收，日志会显示脱敏后的原因。
 - **只支持原始 UTF-8/文本**：Redis 客户端使用 `decode_responses=True`，非 UTF-8 数据会被替换解码。
 - **时区**：所有窗口、日志时间、邮件时间统一按北京时间（UTC+8，无夏令时）；与 Runner 本地时区无关；cron-job.org 任务时区也设为 `Asia/Shanghai`。
-- **已验证与未验证**：仓库内 118 项单元测试使用假 Redis/SMTP 验证协议与逻辑（双频道配置与脱敏、按频道独立去重、频道邮件渲染与 HTML 转义/主题注入防护、频道切换错峰发信、双频道订阅/路由/分频道统计/部分 ACK 重连；本轮新增失败告警/触发审计文案与渲染、心跳配置/脱敏/回调/上报、可选 redis 导入与 CLI 演练、`trigger_guard.py` 运行筛选与 API/告警/演练、`setup_jobs.py` 通知字段/回读校验/API 故障处理），并额外用真实 redis-py 8.2.1 客户端对本地 RESP2 模拟服务验证过订阅/心跳/重连。
-  - 2026-12-26 本轮本地验证（临时目录，不读取真实 `.env`，不连接真实 Redis/SMTP，未在 GitHub Actions 运行）：118 项单元测试通过、ruff 无告警、py_compile 通过；workflow 用 YAML `BaseLoader` 解析通过（7 个步骤、6 条 schedule、`permissions: actions: read`，触发审计与失败告警步骤只注入 SMTP/MAIL 相关 Secrets，不注入 Redis/心跳）；用 `python -S`（不加载 site-packages，模拟 `redis` 未安装）运行 `notify_listener.py --failure-alert {morning,afternoon,unknown} --dry-run` 均退出 0，主题与运维边界文案正确、无 Traceback、无信号邮件话术；缺失 redis 时监听模式明确退出 2；模拟 `trigger_guard.py` 缺少 `GITHUB_TOKEN` 退出 1、触发缺失/不健康告警 `--dry-run` 输出正确且无敏感值；所有输出均未泄露测试用频道名、密码、邮箱、PAT 或心跳 URL。
+- **已验证与未验证**：仓库内 124 项单元测试使用假 Redis/SMTP 验证协议与逻辑（双频道配置与脱敏、按频道独立去重、频道邮件渲染与 HTML 转义/主题注入防护、频道切换错峰发信、双频道订阅/路由/分频道统计/部分 ACK 重连；本轮新增失败告警/触发审计文案与渲染、心跳配置/脱敏/回调/上报、可选 redis 导入与 CLI 演练、`trigger_guard.py` 运行筛选与 API/告警/演练、`setup_jobs.py` 通知字段/完整请求与时间表回读校验/`someFailed` 与重复任务保护/API 故障处理），并额外用真实 redis-py 8.2.1 客户端对本地 RESP2 模拟服务验证过订阅/心跳/重连。
+  - 2026-12-26 本轮本地验证（临时目录，不读取真实 `.env`，不连接真实 Redis/SMTP，未在 GitHub Actions 运行）：124 项单元测试通过、ruff 无告警、py_compile 通过；workflow 用 YAML `BaseLoader` 解析通过（7 个步骤、6 条 schedule、`permissions: actions: read`，触发审计与失败告警步骤只注入 SMTP/MAIL 相关 Secrets，不注入 Redis/心跳）；用 `python -S`（不加载 site-packages，模拟 `redis` 未安装）运行 `notify_listener.py --failure-alert {morning,afternoon,unknown} --dry-run` 均退出 0，主题与运维边界文案正确、无 Traceback、无信号邮件话术；缺失 redis 时监听模式明确退出 2；模拟 `trigger_guard.py` 缺少 `GITHUB_TOKEN` 退出 1、触发缺失/不健康告警 `--dry-run` 输出正确且无敏感值；所有输出均未泄露测试用频道名、密码、邮箱、PAT 或心跳 URL。
   - 2026-12-26 远程部署验证（代码 commit `2ff1429` 已推送 `main`）：① 用新版 `setup_jobs.py` 更新 4 个 cron-job.org 任务（jobId 9155993–9155996），4 条均回读 `verified ... notification mode=1`、`enabled=true`、`onFailure/onSuccess/onDisable=true`，退出码 0；REST API 无法查询/验证通知渠道，脚本结束时已打印控制台配置提醒。② 手动触发 `test_mail=true` 运行 `51907159249`（`workflow_dispatch`，`window=none`，head `2ff1429`）成功：Actions 中 118 项单元测试通过（`Ran 118 tests` / `OK`），`Run notifier` 发送测试邮件成功；`Check cron-job.org trigger health` 与 `Send automatic failure alert` 按事件条件跳过；日志扫描未出现真实频道名、Redex 密码、SMTP 授权码、心跳 URL 或 GitHub token。
+  - 2026-12-26 最终深入核查（本地，未改 workflow 运行逻辑）：GitHub 仓库仍为 Public、默认分支 `main`、workflow 状态 `active`，Secrets 仍为 12 个且未设置 `HEARTBEAT_MORNING_URL` / `HEARTBEAT_AFTERNOON_URL`；实时 GET 4 个 cron-job.org 任务详情确认 URL、方法、30 秒超时、时区、时间表、下次执行时间、Authorization 头、body 与通知字段匹配预期；复查 actions/toolkit #1034 与 RunsOn 文档确认 `continue-on-error: true` 步骤失败后 `failure()` 仍为 false（guard 自身失败不会误触发失败告警步骤）；复核告警邮件渲染与真实 `.env` 敏感值比对无泄露；增强 `setup_jobs.py` 为完整字段回读校验（URL/方法/超时/`saveResponses`/`redirectSuccess`/`auth.enable`/`schedule`/headers/body），新增 `someFailed=true` 与同名重复任务拒绝写入保护、初始 API 失败明确返回 1（不打印 Traceback），并补测试至 124 项（ruff、py_compile、`git diff --check` 通过）。核查期间 cron-job.org API 返回 429（配额/限流），未能再次拉取完整 `/jobs` 列表复核其余任务 URL，新版 `setup_jobs.py` 也尚未用真实 API 重新执行；4 条历史任务详情已人工核对匹配新校验字段。
   - 2026-12-24 GitHub 托管 Runner 实测：① `test_mail=true` 通过 QQ SMTP 成功发信（run `51577010419`）；② `dry_run=true, minutes=2` 成功连接并订阅真实 Redex 频道，2 分钟收到 11 次心跳、0 错误（run `51577113490`，当时为非交易时段）。
   - 2026-12-25 09:44:07–11:39:07 手动真实监听 115 分钟（run `51703853615`，旧 workflow `d960789`，`--minutes 115`）成功：`已连接 Redex 并订阅频道`，收到心跳 688 次，单信号 / 批量 / 未识别邮件均 0 封，处理错误 0 次；监听期间未出现真实开单信号（09:15–09:44 未覆盖）。该次为旧版单频道代码。
   - 2026-12-25 10:43 cron-job.org 临时任务携带自定义 `Authorization` 头访问 GitHub API：计划 10:43:00、实际 10:43:08，`status=1`、`HTTP 200`，验证后已删除该临时任务。
@@ -362,10 +363,10 @@ Linux/macOS 下 `pip install -r requirements.txt` 与 `python3` 即可；`requir
 | cron-job.org 历史 `401` / `403` | 任务请求头里的 GitHub PAT 失效或无权限；新建仅授权本仓库的 fine-grained PAT（`Actions: Read and write`，必要时补 `Contents: Read`），设置 `CJO_API_KEY`、`GH_PAT` 后运行 `external-trigger/cron-job-org/setup_jobs.py` 更新 4 个任务 |
 | cron-job.org 历史执行时间比计划晚几秒到几十秒 | 免费平台正常抖动（2026-12-25 实测约 8–41 秒）；相对 71–75 分钟提前量可忽略，不影响覆盖开盘 |
 | 收不到 cron-job.org 的失败/停用/恢复通知邮件 | 先登录 cron-job.org 控制台 `Settings → Notification channels`，确认邮箱渠道已添加、完成确认且未停用（或内置账户邮箱已启用并能收信），并在控制台发送测试通知；REST API 无法创建/查看/确认渠道。再用新版 `setup_jobs.py` 更新任务并确认回读输出 4 条 `verified ... notification mode=1`、退出码 0。若 GitHub 已返回 `HTTP 204` 但 Actions 后续失败，cron-job.org 不会发失败通知，应依赖 GitHub 自动运行失败告警/触发审计/心跳 |
-| 收到 `[开单信号] cron-job.org 主触发异常` 或 `...触发的运行异常` | 这是 GitHub schedule 后备运行前的审计告警：前者表示北京时间当天同窗口没有查到任何 `workflow_dispatch` 运行（检查 cron-job.org 任务历史与下次执行时间、任务是否启用、GitHub PAT、GitHub 是否受理 dispatch）；后者表示有运行但全部为失败/取消/超时等（打开当天同窗口的 Actions 运行日志排查）。告警正文会说明本次 schedule 能否继续接管剩余时段；同窗口最多 3 条 schedule，可能收到 1–3 封重复告警。邮件不含真实频道名与信号内容 |
+| 收到 `[开单信号] cron-job.org 主触发异常` 或 `...触发的运行异常` | 这是 GitHub schedule 后备运行前的审计告警：前者表示北京时间当天同窗口没有查到任何 `workflow_dispatch` 运行（检查 cron-job.org 任务历史与下次执行时间、任务是否启用、GitHub PAT、GitHub 是否受理 dispatch）；后者表示有运行但全部为失败/取消/超时等（打开当天同窗口的 Actions 运行日志排查）。告警正文会说明本次 schedule 能否继续接管剩余时段；同窗口最多 3 条 schedule，可能收到 1–3 封重复告警。若首条 schedule 已接管监听，后续排队 schedule 在窗口截止后仍可能再发“截止已过、可能漏信号”的告警，请结合首封时间与 Actions 运行记录判断是否已由后备覆盖。邮件不含真实频道名与信号内容 |
 | 收到 `[开单信号] 自动运行失败告警（…）` | 某个自动运行（schedule 或 `window=morning/afternoon`）有步骤失败；打开邮件中的 Actions 运行链接查看失败步骤。该告警只用 SMTP，若 SMTP 本身故障可能收不到，请同时查看 GitHub Actions 页面与 cron-job.org 历史。普通手动 `window=none`/`test_mail` 失败不会发此告警（设计如此） |
-| healthchecks.io 显示 down / 收不到心跳告警 | 确认已创建两个 Cron Check 且时区为 `Asia/Shanghai`、计划为 `0 8 * * 1-5` 与 `50 11 * * 1-5`（早于实际 ping 的 ping 不计入，不要把计划时间设在主触发之后）、Grace Time 约 20 分钟；确认 healthchecks 账户邮箱已验证且 Email 集成启用；确认 GitHub Secrets `HEARTBEAT_MORNING_URL`/`HEARTBEAT_AFTERNOON_URL` 已设置且为对应窗口的完整 Ping URL；日志应出现“运行心跳：已配置”，订阅成功后出现“运行心跳已上报”。若日志显示“未配置”或“发送失败”，按日志脱敏原因排查；`--dry-run` 与手动 `--minutes` 不上报 |
-| `setup_jobs.py` 返回 `verification FAILED` 或退出码 1 | 写入后 GET `/jobs/<id>` 回读的字段与预期不符（`enabled`、`title`、`folderId` 或 `notification.onFailure/onFailureCount/onSuccess/onDisable/onSslCertExpiry/mode`）；检查 cron-job.org 控制台该任务的通知设置是否被账户策略覆盖。脚本不会因单个任务回读失败中止，其余任务仍会处理，最后汇总失败任务并返回 1。注意 API 回读成功不代表控制台邮箱渠道已就绪 |
+| healthchecks.io 显示 down / 收不到心跳告警 | 确认已创建两个 Cron Check 且时区为 `Asia/Shanghai`、计划为 `0 8 * * 1-5` 与 `50 11 * * 1-5`（早于实际 ping 的 ping 不计入，不要把计划时间设在主触发之后）、Grace Time 25–30 分钟；确认 healthchecks 账户邮箱已验证且 Email 集成启用；确认 GitHub Secrets `HEARTBEAT_MORNING_URL`/`HEARTBEAT_AFTERNOON_URL` 已设置且为对应窗口的完整 Ping URL；日志应出现“运行心跳：已配置”，订阅成功后出现“运行心跳已上报”。若日志显示“未配置”或“发送失败”，按日志脱敏原因排查；`--dry-run` 与手动 `--minutes` 不上报 |
+| `setup_jobs.py` 返回 `verification FAILED` 或退出码 1 | 写入后 GET `/jobs/<id>` 回读的字段与预期不符（`enabled`、`title`、`folderId`、`notification.*`、`url`、`requestMethod`、`requestTimeout`、`saveResponses`、`redirectSuccess`、`auth.enable`、`schedule.*`、`extendedData.headers.*`、`extendedData.body`）；检查 cron-job.org 控制台该任务的设置是否被账户策略覆盖、请求头是否被截断或 URL/时间表被改动。脚本不会因单个任务回读失败中止，其余任务仍会处理，最后汇总失败任务并返回 1。若退出信息含 `someFailed=true` 或 `duplicate managed jobs`，表示任务列表不完整或存在同名重复任务，脚本会拒绝写入，需在控制台稍后重试或先删除重复任务。注意 API 回读成功不代表控制台邮箱渠道已就绪 |
 | 私有仓库跑了几天后不再运行 | 多半是免费 Actions 分钟数用尽；查看 Billing，或改为 Public 仓库/购买分钟数/调整 cron |
 | 收到重复旧消息 | Pub/Sub 重连不会重放，但服务端若重复发布同一原文，只在同一频道内的 `DEDUPE_SECONDS` 窗口合并；不同频道独立去重；超过窗口会再次提醒 |
 | 方向显示“未指定(0)”/“其他(x)”/“类型缺失” | 这是按原始 `type` 字段的如实标注，请直接查看邮件里的原始 JSON；原程序对非 1 值的分支处理可能与你的预期不同 |
@@ -392,4 +393,4 @@ python notify_listener.py --test-mail
 python trigger_guard.py --window morning --dry-run
 ```
 
-测试覆盖（118 项）：配置加载/`.env`/双频道校验与脱敏、心跳 URL 校验与脱敏、单只/批量/未识别解析、主题与 HTML 转义/主题注入防护、频道名渲染、按频道独立去重、频道切换错峰、Redis 告警节流、SMTP SSL/STARTTLS/自动升级、后台重试与退出 flush、信号处理器、Redis 双频道订阅/路由/分频道统计/心跳 PING-PONG/超时重连/坏 ACK/部分 ACK/退订重连、`on_subscribed` 回调与心跳上报、失败告警与触发审计文案（运维边界、HTML 转义、URL 校验、无频道名）、`--failure-alert` 参数与子进程演练（含模拟缺 redis）、`trigger_guard.py` 运行筛选/API/脱敏/演练/失败分支、`setup_jobs.py` 通知字段/回读校验/API 错误/缺环境变量、窗口截止与 CLI 参数。
+测试覆盖（124 项）：配置加载/`.env`/双频道校验与脱敏、心跳 URL 校验与脱敏、单只/批量/未识别解析、主题与 HTML 转义/主题注入防护、频道名渲染、按频道独立去重、频道切换错峰、Redis 告警节流、SMTP SSL/STARTTLS/自动升级、后台重试与退出 flush、信号处理器、Redis 双频道订阅/路由/分频道统计/心跳 PING-PONG/超时重连/坏 ACK/部分 ACK/退订重连、`on_subscribed` 回调与心跳上报、失败告警与触发审计文案（运维边界、HTML 转义、URL 校验、无频道名）、`--failure-alert` 参数与子进程演练（含模拟缺 redis）、`trigger_guard.py` 运行筛选/API/脱敏/演练/失败分支、`setup_jobs.py` 通知字段/完整请求与时间表回读校验/`someFailed` 与重复任务保护/API 错误/缺环境变量、窗口截止与 CLI 参数。
