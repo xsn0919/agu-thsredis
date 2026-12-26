@@ -80,7 +80,7 @@ GitHub PAT 建议使用 **fine-grained PAT**，只授权 `xsn0919/agu-thsredis` 
 - 若 dispatch 返回 403，再补 `Contents: Read`（不要给写权限）
 - 设置 30–90 天有效期，到期前轮换并重新运行本脚本
 
-## 验证记录（2026-12-25 实测 + 2026-12-26 本地验证）
+## 验证记录（2026-12-25 实测 + 2026-12-26 本地与远程部署验证）
 
 - 10:43 临时任务（GET workflow 元数据，验证后已删除）：携带自定义 `Authorization` 头访问 GitHub 成功，计划 10:43:00、实际 10:43:08，`status=1`、`HTTP 200`。
 - 11:50 下午主触发 `9155995`：计划 11:50:00、实际 11:50:21（`jitter=21789 ms`），`status=1`、`HTTP 204`；GitHub 于 11:50:23 创建 run `51719881504`（`workflow_dispatch`，`head=8b3c27a`，标题 `Redex 信号提醒 [afternoon]`，旧版单频道代码），11:50:52 进入 `Run notifier`，实际监听至 15:05 截止，15:05:04 更新为 `success`，验证下午窗口全程覆盖。
@@ -90,7 +90,8 @@ GitHub PAT 建议使用 **fine-grained PAT**，只授权 `xsn0919/agu-thsredis` 
 - 上午 08:00 / 08:15 任务创建时（10:41）已过当天计划时间，首次自动执行是 2026-12-28（周一）；它们与已验证的下午任务使用同一套请求模板与认证头。
 - 新版部署后验证（2026-12-25 下午，commit `cea4d67`）：手动 `test_mail` run `51759475019` 成功；非交易时段手动 2 分钟真实监听 run `51759543906` 成功，71 项测试通过，订阅 2 个频道并正常结束，日志只显示“频道1/频道2”，未出现真实频道名。
 - 2026-12-26 本地验证（未调用真实 cron-job.org API，未在 GitHub Actions 运行）：118 项单元测试全部通过，其中新增 `tests/test_cron_setup.py` 用模拟 API 验证了 `setup_jobs.py` 的 `mode=1` 通知负载、4 任务请求体、更新/创建流程、写入后回读校验、回读失败汇总返回 1、缺环境变量返回 2、`api()` 错误与输出不含密钥；`trigger_guard.py` 与失败告警相关逻辑也由 `tests/test_trigger_guard.py`、`tests/test_core.py`、`tests/test_listener.py` 覆盖；workflow YAML 解析确认触发审计与失败告警步骤存在且只注入 SMTP/MAIL Secrets。
-- **尚未验证**：上午 08:00 / 08:15 的首次真实自动执行；新版双频道订阅与按窗口拆分并发组后的首个交易日自动运行；两个频道同时收到真实信号时的真实 SMTP 错峰发送；cron-job.org 控制台邮箱渠道是否已添加并确认、账户邮箱是否可收信；新版 `setup_jobs.py` 用真实凭据将 4 个任务更新为 `mode=1` 并回读通过；cron-job.org 任务失败/恢复/自动停用通知的真实邮件送达；GitHub 失败告警步骤与 `trigger_guard.py` 在真实 Actions 失败/schedule 场景中的运行；healthchecks.io 心跳 Check 与 Secrets 尚未配置。以上需要用户在轮换凭据后手动运行脚本、在控制台确认渠道并推送本版本代码后，由下一个交易日或受控失败场景验证。
+- 2026-12-26 远程部署（代码 commit `2ff1429` 已推送 `main`）：用新版 `setup_jobs.py` 更新 4 个任务，jobId `9155993` / `9155994` / `9155995` / `9155996` 均输出 `updated` 并通过回读校验（`enabled=true`、`notification mode=1`、`onFailure/onSuccess/onDisable=true`），退出码 0；脚本结束时打印了 REST API 无法验证通知渠道的控制台配置提醒。手动 `test_mail=true` 运行 `51907159249`（`workflow_dispatch`，`window=none`，head `2ff1429`）成功，Actions 中 118 项测试通过且测试邮件发送成功。
+- **尚未验证**：上午 08:00 / 08:15 的首次真实自动执行；新版双频道订阅与按窗口拆分并发组后的首个交易日自动运行；两个频道同时收到真实信号时的真实 SMTP 错峰发送；cron-job.org 控制台邮箱渠道是否已添加并确认、账户邮箱是否可收信；cron-job.org 任务失败/恢复/自动停用通知的真实邮件送达（任务级 `mode=1` 与通知开关已通过 API 回读校验）；GitHub 失败告警步骤与 `trigger_guard.py` 在真实 Actions 失败/schedule 场景中的运行；healthchecks.io 心跳 Check 与 Secrets 尚未配置。以上需在控制台确认邮箱渠道、按需配置心跳后，由下一个交易日或受控失败场景验证。
 
 ## 检查与排障
 
