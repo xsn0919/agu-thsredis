@@ -547,6 +547,118 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(stats.heartbeats, 1)
         self.assertIn("订阅已被取消", "\n".join(cm.output))
 
+    def test_on_subscribed_callback_once_and_error_does_not_stop_listener(self):
+        settings = make_settings()
+        notifier = RecordingNotifier()
+        client = FakeRedisClient(self.clock, script=[("msg", "xintiao")])
+        factory = FakeFactory([client])
+        calls = []
+
+        def callback():
+            calls.append(self.clock.now)
+            raise RuntimeError("heartbeat failed channel-secret redis-secret")
+
+        listener = self.make_listener(
+            settings, factory, notifier, on_subscribed=callback
+        )
+        with self.assertLogs(self.logger, level="INFO") as cm:
+            stats = listener.run(2.0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(stats.heartbeats, 1)
+        self.assertEqual(stats.errors, 0)
+        log_text = "\n".join(cm.output)
+        self.assertIn("订阅成功回调执行失败", log_text)
+        self.assertIn("***", log_text)
+        for secret in ("channel-secret", "redis-secret"):
+            self.assertNotIn(secret, log_text)
+
+    def test_on_subscribed_callback_waits_for_full_ack_and_only_once(self):
+        settings = make_settings(REDIS_CHANNEL="chan-a", REDIS_CHANNEL_2="chan-b", REDIS_ALERT_AFTER="0")
+        notifier = RecordingNotifier()
+        partial = FakeRedisClient(self.clock, ack_mode="partial")
+        good = FakeRedisClient(self.clock, script=[("msg", "xintiao")])
+        factory = FakeFactory([partial, good])
+        calls = []
+        listener = self.make_listener(
+            settings, factory, notifier, on_subscribed=lambda: calls.append(self.clock.now),
+            io_timeout=2.0, receive_timeout=1.0, idle_seconds=10.0,
+        )
+        with self.assertLogs(self.logger, level="INFO") as cm:
+            stats = listener.run(8.0)
+        self.assertEqual(factory.created, 2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(stats.heartbeats, 1)
+        self.assertIn("未收到频道订阅确认", "\n".join(cm.output))
+
+    def test_ping_heartbeat_success_failure_and_redaction(self):
+        class FakeResponse:
+            def __init__(self, status):
+                self.status = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class FakeOpener:
+            def __init__(self, result):
+                self.result = result
+                self.calls = []
+
+            def __call__(self, request, timeout=0):
+                self.calls.append((request, timeout))
+                if isinstance(self.result, Exception):
+                    raise self.result
+                return FakeResponse(self.result)
+
+        settings = make_settings(
+            HEARTBEAT_MORNING_URL="https://hc-ping.com/11111111-2222-3333-4444-555555555555"
+        )
+        url = settings.heartbeat_url_for_window("morning")
+        opener = FakeOpener(200)
+        with self.assertLogs(self.logger, level="INFO") as cm:
+            ok = n.ping_heartbeat(
+                url, "morning", logger=self.logger, redact=settings.redact, opener=opener
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(opener.calls), 1)
+        request, timeout = opener.calls[0]
+        self.assertEqual(request.full_url, url)
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(timeout, n.HEARTBEAT_TIMEOUT)
+        success_log = "\n".join(cm.output)
+        self.assertIn("心跳已上报", success_log)
+        self.assertNotIn("hc-ping.com", success_log)
+        self.assertNotIn("11111111-2222-3333-4444-555555555555", success_log)
+
+        leaky_error = RuntimeError(f"boom {url} 11111111-2222-3333-4444-555555555555")
+        with self.assertLogs(self.logger, level="WARNING") as cm:
+            ok = n.ping_heartbeat(
+                url, "morning", logger=self.logger, redact=settings.redact,
+                opener=FakeOpener(leaky_error),
+            )
+        self.assertFalse(ok)
+        failure_log = "\n".join(cm.output)
+        self.assertIn("心跳发送失败", failure_log)
+        self.assertIn("***", failure_log)
+        self.assertNotIn("hc-ping.com", failure_log)
+        self.assertNotIn("11111111-2222-3333-4444-555555555555", failure_log)
+
+        with self.assertLogs(self.logger, level="WARNING") as cm:
+            ok = n.ping_heartbeat(
+                url, "morning", logger=self.logger, redact=settings.redact,
+                opener=FakeOpener(503),
+            )
+        self.assertFalse(ok)
+        self.assertIn("HTTP 503", "\n".join(cm.output))
+        self.assertFalse(
+            n.ping_heartbeat(
+                "", "morning", logger=self.logger, redact=settings.redact,
+                opener=FakeOpener(200),
+            )
+        )
+
     def test_zero_duration_does_not_connect(self):
         settings = make_settings()
         notifier = RecordingNotifier()
@@ -595,6 +707,10 @@ class WindowAndCliTests(unittest.TestCase):
         self.assertTrue(args.test_mail)
         self.assertTrue(args.dry_run)
 
+        args = n.parse_args(["--failure-alert", "morning", "--dry-run"])
+        self.assertEqual(args.failure_alert, "morning")
+        self.assertTrue(args.dry_run)
+
         bad_cases = [
             [],
             ["--minutes", "0"],
@@ -604,6 +720,10 @@ class WindowAndCliTests(unittest.TestCase):
             ["--window", "morning", "--minutes", "5"],
             ["--test-mail", "--minutes", "5"],
             ["--test-mail", "--announce"],
+            ["--failure-alert", "evening"],
+            ["--failure-alert", "morning", "--window", "morning"],
+            ["--failure-alert", "morning", "--test-mail"],
+            ["--failure-alert", "morning", "--announce"],
         ]
         for argv in bad_cases:
             with self.subTest(argv=argv):
@@ -632,7 +752,8 @@ class WindowAndCliTests(unittest.TestCase):
     def test_cli_test_mail_dry_run_subprocess(self):
         config_keys = {
             "REDIS_HOST", "REDIS_PORT", "REDIS_PASSWORD", "REDIS_CHANNEL",
-            "REDIS_CHANNEL_2", "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY",
+            "REDIS_CHANNEL_2", "HEARTBEAT_MORNING_URL", "HEARTBEAT_AFTERNOON_URL",
+            "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY",
             "SMTP_USER", "SMTP_PASS", "MAIL_FROM", "MAIL_TO", "MAIL_CC",
             "MAIL_SUBJECT_PREFIX", "NOTIFY_BATCH", "NOTIFY_UNKNOWN",
             "NOTIFY_STARTUP", "DEDUPE_SECONDS", "REDIS_ALERT_AFTER",
@@ -654,6 +775,46 @@ class WindowAndCliTests(unittest.TestCase):
         self.assertIn("[开单信号] 邮件通道测试", result.stdout)
         self.assertIn("不代表", result.stdout)
         self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_failure_alert_dry_run_subprocess(self):
+        config_keys = {
+            "REDIS_HOST", "REDIS_PORT", "REDIS_PASSWORD", "REDIS_CHANNEL",
+            "REDIS_CHANNEL_2", "HEARTBEAT_MORNING_URL", "HEARTBEAT_AFTERNOON_URL",
+            "SMTP_HOST", "SMTP_PORT", "SMTP_SECURITY",
+            "SMTP_USER", "SMTP_PASS", "MAIL_FROM", "MAIL_TO", "MAIL_CC",
+            "MAIL_SUBJECT_PREFIX", "NOTIFY_BATCH", "NOTIFY_UNKNOWN",
+            "NOTIFY_STARTUP", "DEDUPE_SECONDS", "REDIS_ALERT_AFTER",
+            "CHANNEL_STAGGER_SECONDS", "RUN_URL",
+        }
+        env = {k: v for k, v in os.environ.items() if k not in config_keys}
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["RUN_URL"] = "https://github.com/xsn0919/agu-thsredis/actions/runs/999"
+        for window, expected in (
+            ("morning", "自动运行失败告警（上午窗口）"),
+            ("afternoon", "自动运行失败告警（下午窗口）"),
+            ("unknown", "自动运行失败告警（自动窗口，时段未识别）"),
+        ):
+            with self.subTest(window=window):
+                result = subprocess.run(
+                    [
+                        sys.executable, str(REPO_ROOT / "notify_listener.py"),
+                        "--failure-alert", window, "--dry-run",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("DRY-RUN EMAIL BEGIN", result.stdout)
+                self.assertIn(f"[开单信号] {expected}", result.stdout)
+                self.assertIn("仅用于通知自动触发或运行异常", result.stdout)
+                self.assertIn("不是成交回报", result.stdout)
+                self.assertNotIn("本邮件仅表示监听频道收到了原始开单信号", result.stdout)
+                self.assertIn(env["RUN_URL"], result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

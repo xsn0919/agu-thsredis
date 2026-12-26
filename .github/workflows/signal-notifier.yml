@@ -59,6 +59,7 @@ on:
 
 permissions:
   contents: read
+  actions: read  # trigger_guard.py 在 schedule 后备运行前查询 GitHub Actions 运行记录
 
 concurrency:
   # 自动触发按上午/下午拆组，保证同一窗口最多一个真实监听进程，且延迟的上午 schedule
@@ -96,7 +97,40 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      # Secrets 只注入到真正需要发信/订阅的这一步，不暴露给 checkout/setup-python/测试步骤
+      # 仅在 GitHub schedule 后备运行时审计当日是否已有 cron-job.org 主触发运行；
+      # 只注入 SMTP 配置（用于异常告警）和 github.token，不注入 Redis / 心跳凭据。
+      # continue-on-error 保证检查自身故障绝不阻断后续备用监听。
+      - name: Check cron-job.org trigger health
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        shell: bash
+        env:
+          PYTHONUNBUFFERED: '1'
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_SECURITY: ${{ secrets.SMTP_SECURITY }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          MAIL_CC: ${{ secrets.MAIL_CC }}
+          MAIL_SUBJECT_PREFIX: ${{ secrets.MAIL_SUBJECT_PREFIX }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_SCHEDULE" in
+            "5 0 * * 1-5"|"25 0 * * 1-5"|"50 0 * * 1-5") window="morning" ;;
+            "5 4 * * 1-5"|"20 4 * * 1-5"|"45 4 * * 1-5") window="afternoon" ;;
+            *)
+              echo "触发检查：未知的定时规则，跳过（不影响后续监听）"
+              exit 0
+              ;;
+          esac
+          echo "触发检查窗口: $window（仅检查 GitHub Actions 触发记录）"
+          python trigger_guard.py --window "$window"
+
+      # Secrets 只注入到真正需要发信/订阅的这一步，不暴露给 checkout/setup-python/测试/触发检查步骤
       - name: Run notifier
         shell: bash
         env:
@@ -112,6 +146,8 @@ jobs:
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
           REDIS_CHANNEL: ${{ secrets.REDIS_CHANNEL }}
           REDIS_CHANNEL_2: ${{ secrets.REDIS_CHANNEL_2 }}
+          HEARTBEAT_MORNING_URL: ${{ secrets.HEARTBEAT_MORNING_URL }}
+          HEARTBEAT_AFTERNOON_URL: ${{ secrets.HEARTBEAT_AFTERNOON_URL }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_SECURITY: ${{ secrets.SMTP_SECURITY }}
@@ -164,3 +200,52 @@ jobs:
           esac
           echo "运行参数: ${args[*]}"
           python notify_listener.py "${args[@]}"
+
+      # 自动运行（schedule 或 window=morning/afternoon）任一步骤失败时，用现有 SMTP 发运维告警；
+      # 普通手动运行与 test_mail 不发。只注入 SMTP 配置，不注入 Redis / 心跳凭据；
+      # notify_listener.py 对 redis 依赖是可选导入，pip install 失败时该步骤仍可发信。
+      - name: Send automatic failure alert
+        if: failure() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.window == 'morning' || inputs.window == 'afternoon')))
+        continue-on-error: true
+        shell: bash
+        env:
+          PYTHONUNBUFFERED: '1'
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_WINDOW: ${{ inputs.window }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_SECURITY: ${{ secrets.SMTP_SECURITY }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          MAIL_CC: ${{ secrets.MAIL_CC }}
+          MAIL_SUBJECT_PREFIX: ${{ secrets.MAIL_SUBJECT_PREFIX }}
+        run: |
+          set -euo pipefail
+          window="unknown"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "$INPUT_WINDOW" in
+              morning|afternoon) window="$INPUT_WINDOW" ;;
+            esac
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            case "$EVENT_SCHEDULE" in
+              "5 0 * * 1-5"|"25 0 * * 1-5"|"50 0 * * 1-5") window="morning" ;;
+              "5 4 * * 1-5"|"20 4 * * 1-5"|"45 4 * * 1-5") window="afternoon" ;;
+            esac
+          fi
+          if [ ! -f notify_listener.py ]; then
+            echo "notify_listener.py 不存在（可能是 checkout 失败），无法发送失败告警；请查看 Actions 日志或外部心跳" >&2
+            exit 0
+          fi
+          if command -v python >/dev/null 2>&1; then
+            py=python
+          elif command -v python3 >/dev/null 2>&1; then
+            py=python3
+          else
+            echo "找不到 python，无法发送失败告警；请查看 Actions 日志或外部心跳" >&2
+            exit 0
+          fi
+          "$py" notify_listener.py --failure-alert "$window"

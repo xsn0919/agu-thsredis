@@ -55,6 +55,8 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(s.notify_startup)
         self.assertEqual(s.dedupe_seconds, 3.0)
         self.assertEqual(s.redis_alert_after, 5)
+        self.assertEqual(s.heartbeat_morning_url, "")
+        self.assertEqual(s.heartbeat_afternoon_url, "")
         text = repr(s)
         for secret in (
             "redis-secret", "channel-secret", "smtp-secret",
@@ -91,6 +93,7 @@ class ConfigTests(unittest.TestCase):
             SMTP_SECURITY="", SMTP_PORT="", NOTIFY_BATCH="",
             NOTIFY_UNKNOWN="", NOTIFY_STARTUP="", DEDUPE_SECONDS="",
             REDIS_ALERT_AFTER="", CHANNEL_STAGGER_SECONDS="", MAIL_FROM="",
+            HEARTBEAT_MORNING_URL="", HEARTBEAT_AFTERNOON_URL="",
         )
         self.assertEqual(s.redis_host, "8.148.243.22")
         self.assertEqual(s.redis_port, 6378)
@@ -224,6 +227,48 @@ class ConfigTests(unittest.TestCase):
         ):
             self.assertNotIn(secret, redacted)
         self.assertIn("***", redacted)
+
+    def test_heartbeat_urls_config_and_redaction(self):
+        morning_url = "https://hc-ping.com/11111111-2222-3333-4444-555555555555"
+        afternoon_url = "https://hc-ping.com/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee?token=secret-token-123"
+        s = make_settings(
+            HEARTBEAT_MORNING_URL=morning_url,
+            HEARTBEAT_AFTERNOON_URL=afternoon_url,
+        )
+        self.assertEqual(s.heartbeat_morning_url, morning_url)
+        self.assertEqual(s.heartbeat_afternoon_url, afternoon_url)
+        self.assertEqual(s.heartbeat_url_for_window("morning"), morning_url)
+        self.assertEqual(s.heartbeat_url_for_window("afternoon"), afternoon_url)
+        self.assertEqual(s.heartbeat_url_for_window("unknown"), "")
+        self.assertEqual(s.heartbeat_url_for_window(None), "")
+        repr_text = repr(s)
+        redacted = s.redact(
+            f"fail {morning_url} {afternoon_url} "
+            "11111111-2222-3333-4444-555555555555 secret-token-123"
+        )
+        for text in (repr_text, redacted):
+            for secret in (
+                "hc-ping.com", "11111111-2222-3333-4444-555555555555",
+                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "secret-token-123",
+            ):
+                self.assertNotIn(secret, text)
+        self.assertIn("***", redacted)
+
+    def test_heartbeat_url_validation_does_not_echo_value(self):
+        bad_values = [
+            ("HEARTBEAT_MORNING_URL", "ftp://hc-ping.com/secret-path"),
+            ("HEARTBEAT_AFTERNOON_URL", "https://hc-ping.com/has space"),
+            ("HEARTBEAT_MORNING_URL", "https://"),
+            ("HEARTBEAT_AFTERNOON_URL", "https://hc-ping.com/line1\nline2"),
+        ]
+        for name, value in bad_values:
+            with self.subTest(name=name, value=value):
+                with self.assertRaises(n.ConfigError) as ctx:
+                    n.load_settings(make_env(**{name: value}))
+                message = str(ctx.exception)
+                self.assertIn(name, message)
+                self.assertNotIn(value, message)
+                self.assertNotIn("secret-path", message)
 
 
 class ParsingTests(unittest.TestCase):
@@ -1084,6 +1129,86 @@ class RenderingTests(unittest.TestCase):
         )
         self.assertIn("监听频道: channel-secret、channel-two-secret", text2)
         self.assertIn("channel-secret、channel-two-secret", html2)
+
+    def test_run_failure_alert_is_ops_only_and_has_no_channel_names(self):
+        run_url = "https://github.com/xsn0919/agu-thsredis/actions/runs/123456"
+        subject, text, html_body = n.render_run_failure_alert(
+            self.settings, "morning", FIXED_NOW, run_url=run_url
+        )
+        self.assertEqual(subject, "[开单信号] 自动运行失败告警（上午窗口）")
+        self.assertIn(n.OPS_NOTICE, text)
+        for body in (text, html_body):
+            self.assertIn("不是成交回报", body)
+            self.assertNotIn(n.IMPORTANT_NOTICE, body)
+            self.assertNotIn("本邮件仅表示监听频道收到了", body)
+            self.assertNotIn("channel-secret", body)
+        self.assertIn("仅用于通知<strong>自动触发或运行异常</strong>", html_body)
+        self.assertIn(run_url, text)
+        self.assertIn(run_url, html_body)
+        self.assertIn("自动运行失败告警", html_body)
+        self.assertIn("cron-job.org 请求成功（HTTP 204）只代表", text)
+
+        unknown_subject, unknown_text, _ = n.render_run_failure_alert(
+            self.settings, "unknown", FIXED_NOW, run_url="javascript:alert(1)"
+        )
+        self.assertEqual(unknown_subject, "[开单信号] 自动运行失败告警（自动窗口，时段未识别）")
+        self.assertIn("自动窗口（时段未识别）", unknown_text)
+        self.assertNotIn("javascript:", unknown_text)
+
+        bad_url = "https://example.com/run\nBcc: evil@example.com"
+        _, bad_url_text, _ = n.render_run_failure_alert(
+            self.settings, "afternoon", FIXED_NOW, run_url=bad_url
+        )
+        self.assertNotIn("Bcc:", bad_url_text)
+        self.assertNotIn("evil@example.com", bad_url_text)
+
+    def test_trigger_guard_alert_missing_before_and_after_deadline(self):
+        before = datetime(2026, 1, 5, 8, 25, tzinfo=n.BEIJING_TZ)
+        deadline = datetime(2026, 1, 5, 11, 35, tzinfo=n.BEIJING_TZ)
+        subject, text, html_body = n.render_trigger_guard_alert(
+            self.settings, "morning", reason=n.TRIGGER_GUARD_MISSING,
+            now=before, deadline=deadline,
+        )
+        self.assertEqual(subject, "[开单信号] cron-job.org 主触发异常（上午窗口）")
+        self.assertIn(n.OPS_NOTICE, text)
+        for body in (text, html_body):
+            self.assertNotIn(n.IMPORTANT_NOTICE, body)
+            self.assertNotIn("本邮件仅表示监听频道收到了", body)
+            self.assertNotIn("channel-secret", body)
+        self.assertIn("仅用于通知<strong>自动触发或运行异常</strong>", html_body)
+        self.assertIn("2026-01-05 11:35:00", text)
+        self.assertIn("仍在运行期内", text)
+        self.assertIn("Settings → Notification channels", text)
+        self.assertIn("HEARTBEAT_MORNING_URL", text)
+
+        after = datetime(2026, 1, 5, 13, 41, tzinfo=n.BEIJING_TZ)
+        _, after_text, after_html = n.render_trigger_guard_alert(
+            self.settings, "morning", reason=n.TRIGGER_GUARD_MISSING,
+            now=after, deadline=deadline,
+        )
+        self.assertIn("已过", after_text)
+        self.assertIn("无法再监听本窗口", after_text)
+        self.assertIn("可能漏掉开单信号", after_html)
+
+    def test_trigger_guard_alert_unhealthy_escapes_and_labels_window(self):
+        now = datetime(2026, 1, 5, 12, 20, tzinfo=n.BEIJING_TZ)
+        deadline = datetime(2026, 1, 5, 15, 5, tzinfo=n.BEIJING_TZ)
+        subject, text, html_body = n.render_trigger_guard_alert(
+            self.settings,
+            "afternoon",
+            reason=n.TRIGGER_GUARD_UNHEALTHY,
+            observed_status="completed/failure<script>（当日同窗口相关运行共 1 条）",
+            now=now,
+            deadline=deadline,
+        )
+        self.assertEqual(subject, "[开单信号] cron-job.org 触发的运行异常（下午窗口）")
+        self.assertIn("completed/failure", text)
+        self.assertIn("相关运行共 1 条", text)
+        self.assertIn("&lt;script&gt;", html_body)
+        self.assertNotIn("<script>", html_body)
+        self.assertIn("cron-job.org 触发的运行异常", html_body)
+        self.assertIn("仍在运行期内", text)
+        self.assertNotIn("channel-secret", text + html_body)
 
 
 if __name__ == "__main__":

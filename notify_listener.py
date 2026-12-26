@@ -18,6 +18,7 @@ import ssl
 import sys
 import threading
 import time
+import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
@@ -25,14 +26,33 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
-import redis
-from redis.backoff import NoBackoff
-from redis.retry import Retry
+try:
+    import redis
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
+except ModuleNotFoundError:
+    # 运维告警（--failure-alert）与触发检查只需标准库；pip install 失败时也要能发信。
+    redis = None  # type: ignore[assignment]
+    NoBackoff = None  # type: ignore[assignment]
+    Retry = None  # type: ignore[assignment]
+
+if redis is not None:
+    _REDIS_ERRORS: tuple[type[BaseException], ...] = (redis.RedisError, OSError, UnicodeError)
+else:
+    _REDIS_ERRORS = (OSError, UnicodeError)
 
 BEIJING_TZ = timezone(timedelta(hours=8), "Asia/Shanghai")
 WINDOW_DEADLINES = {"morning": (11, 35), "afternoon": (15, 5)}
 WINDOW_LABELS = {"morning": "上午", "afternoon": "下午"}
+WINDOW_ALERT_LABELS = {
+    "morning": "上午窗口",
+    "afternoon": "下午窗口",
+    "unknown": "自动窗口（时段未识别）",
+}
+TRIGGER_GUARD_MISSING = "missing"
+TRIGGER_GUARD_UNHEALTHY = "run_unhealthy"
 MAX_MINUTES = 180
 
 # Redis 订阅参数（参考原程序 redis_link.py）
@@ -49,6 +69,7 @@ INITIAL_DELAYS = (1.0, 2.0)
 PENDING_BACKOFF = (30.0, 60.0, 120.0, 300.0)
 FLUSH_SECONDS = 25.0
 SMTP_TIMEOUT = 15.0
+HEARTBEAT_TIMEOUT = 10.0
 REDIS_ALERT_COOLDOWN = 1800.0
 CHANNEL_STAGGER_SECONDS = 2.0
 
@@ -127,6 +148,8 @@ class Settings:
     dedupe_seconds: float = 3.0
     redis_alert_after: int = 5
     channel_stagger_seconds: float = CHANNEL_STAGGER_SECONDS
+    heartbeat_morning_url: str = field(default="", repr=False)
+    heartbeat_afternoon_url: str = field(default="", repr=False)
 
     @property
     def redis_channels(self) -> tuple[str, ...]:
@@ -140,8 +163,15 @@ class Settings:
         except ValueError:
             return None
 
+    def heartbeat_url_for_window(self, window: str | None) -> str:
+        """返回自动窗口对应的外部心跳 ping URL；未配置或非自动窗口返回空串。"""
+        return {
+            "morning": self.heartbeat_morning_url,
+            "afternoon": self.heartbeat_afternoon_url,
+        }.get(window or "", "")
+
     def redact(self, text: Any) -> str:
-        """把日志/错误信息里可能出现的凭据、频道名和邮箱地址替换掉。"""
+        """把日志/错误信息里可能出现的凭据、频道名、心跳 URL 和邮箱地址替换掉。"""
         out = str(text)
         secrets = {
             self.redis_password,
@@ -151,7 +181,22 @@ class Settings:
             self.mail_from,
             *self.mail_to,
             *self.mail_cc,
+            self.heartbeat_morning_url,
+            self.heartbeat_afternoon_url,
         }
+        for url in (self.heartbeat_morning_url, self.heartbeat_afternoon_url):
+            if not url:
+                continue
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                continue
+            token = parsed.path.strip("/")
+            if len(token) >= 8:
+                secrets.add(token)
+            for _, value in parse_qsl(parsed.query, keep_blank_values=False):
+                if len(value) >= 8:
+                    secrets.add(value)
         for secret in sorted((s for s in secrets if s), key=len, reverse=True):
             out = out.replace(secret, "***")
         return out
@@ -258,6 +303,22 @@ def _split_addresses(raw: str, name: str, errors: list[str]) -> tuple[str, ...]:
     return tuple(addresses)
 
 
+def _validate_heartbeat_url(name: str, value: str, errors: list[str]) -> None:
+    if not value:
+        return
+    message = f"{name} 格式无效（必须是不含空白/控制字符的 http/https URL）"
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        errors.append(message)
+        return
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        errors.append(message)
+        return
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        errors.append(message)
+
+
 def load_settings(
     env: Mapping[str, Any] | None = None,
     *,
@@ -360,6 +421,10 @@ def load_settings(
         30.0,
         errors,
     )
+    heartbeat_morning_url = get("HEARTBEAT_MORNING_URL")
+    heartbeat_afternoon_url = get("HEARTBEAT_AFTERNOON_URL")
+    _validate_heartbeat_url("HEARTBEAT_MORNING_URL", heartbeat_morning_url, errors)
+    _validate_heartbeat_url("HEARTBEAT_AFTERNOON_URL", heartbeat_afternoon_url, errors)
 
     if missing:
         errors.insert(0, "缺少必填配置: " + ", ".join(missing))
@@ -387,6 +452,8 @@ def load_settings(
         dedupe_seconds=dedupe_seconds,
         redis_alert_after=redis_alert_after,
         channel_stagger_seconds=channel_stagger_seconds,
+        heartbeat_morning_url=heartbeat_morning_url,
+        heartbeat_afternoon_url=heartbeat_afternoon_url,
     )
 
 
@@ -533,6 +600,10 @@ def parse_message(raw: Any) -> Classification:
 # ---------------------------------------------------------------------------
 
 IMPORTANT_NOTICE = "本邮件仅表示监听频道收到了原始开单信号，不是成交回报，也不代表实际委托已提交或成交。"
+OPS_NOTICE = (
+    "本邮件仅用于通知自动触发或运行异常，不代表收到任何原始开单信号，"
+    "不是成交回报，也不代表实际委托已提交或成交。"
+)
 SINGLE_TYPE_NOTE = (
     "原程序 process_trade_data 对带 strategy 的信号仅在 type==1 时进入买入分支，其他存在的 type 值会进入卖出分支，"
     "缺失 type 时会在读取字段时出错；本邮件的方向标签只是字段解读，请以原始 type 和同花顺客户端为准。"
@@ -542,6 +613,7 @@ BATCH_TYPE_NOTE = (
     "本邮件的方向标签只是字段解读，请以原始 JSON 和同花顺客户端为准。"
 )
 _FOOTER = "本邮件由 signal-notifier 自动发送。\n再次提醒：这不是成交回报，也不代表实际委托已提交或成交。"
+_OPS_FOOTER = "本邮件由 signal-notifier 自动发送，仅用于自动触发/运行异常通知。"
 
 
 def _clip(text: Any, limit: int) -> str:
@@ -710,6 +782,36 @@ def _html_shell(title: str, eyebrow: str, badge: str, badge_bg: str, body_html: 
       {body_html}
       <div style="margin-top:20px;padding-top:12px;border-top:1px solid #e4e7eb;color:#7b8794;font-size:12px;">
         本邮件由 signal-notifier 自动发送。再次提醒：这不是成交回报，也不代表实际委托已提交或成交。
+      </div>
+    </div>
+  </div>
+</body>
+</html>"""
+
+
+def _html_ops_shell(
+    title: str, eyebrow: str, badge: str, badge_bg: str, body_html: str
+) -> str:
+    """运维告警邮件 HTML 外壳；不使用“监听频道收到了原始开单信号”的话术。"""
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)}</title></head>
+<body style="margin:0;padding:16px;background:#f4f5f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',Arial,sans-serif;color:#1f2933;line-height:1.6;">
+  <div style="max-width:720px;margin:0 auto;background:#ffffff;border:1px solid #e4e7eb;border-radius:8px;overflow:hidden;">
+    <div style="padding:16px 20px;background:#1f2933;color:#ffffff;">
+      <div style="font-size:13px;opacity:.85;">{html.escape(eyebrow)}</div>
+      <div style="font-size:20px;font-weight:700;margin-top:6px;">
+        <span style="display:inline-block;padding:2px 10px;border-radius:999px;background:{badge_bg};color:#ffffff;font-size:14px;vertical-align:middle;">{html.escape(badge)}</span>
+        <span style="vertical-align:middle;margin-left:8px;word-break:break-all;">{html.escape(title)}</span>
+      </div>
+    </div>
+    <div style="padding:16px 20px;">
+      <div style="margin:0 0 16px;padding:10px 12px;background:#fff8e6;border-left:4px solid #d99a00;color:#5c4400;font-size:13px;">
+        本邮件仅用于通知<strong>自动触发或运行异常</strong>，不代表收到任何原始开单信号，<strong>不是成交回报</strong>，也不代表实际委托已提交或成交。
+      </div>
+      {body_html}
+      <div style="margin-top:20px;padding-top:12px;border-top:1px solid #e4e7eb;color:#7b8794;font-size:12px;">
+        本邮件由 signal-notifier 自动发送，仅用于自动触发/运行异常通知。
       </div>
     </div>
   </div>
@@ -1118,6 +1220,216 @@ def render_redis_alert(
         '<p style="margin:0;font-size:13px;color:#52606d;">告警节流：同一轮连接异常最多每 30 分钟提醒一次；恢复后只写日志，不再单独发恢复邮件。</p>'
     )
     html_body = _html_shell("Redex 订阅连接异常", "信号监听脚本", "异常", "#c0392b", body)
+    return subject, text, html_body
+
+
+def _window_alert_key(window: str) -> str:
+    return window if window in WINDOW_ALERT_LABELS else "unknown"
+
+
+def _window_alert_label(window: str) -> str:
+    return WINDOW_ALERT_LABELS[_window_alert_key(window)]
+
+
+def _window_alert_suffix(window: str) -> str:
+    return {
+        "morning": "（上午窗口）",
+        "afternoon": "（下午窗口）",
+        "unknown": "（自动窗口，时段未识别）",
+    }[_window_alert_key(window)]
+
+
+def _safe_public_url(value: Any) -> str:
+    candidate = str(value or "").strip()
+    if not candidate or len(candidate) > 300:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return ""
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return ""
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return candidate
+
+
+def _html_bullet_list(items: Iterable[str]) -> str:
+    lis = "".join(f"<li>{html.escape(str(item))}</li>" for item in items)
+    return f'<ul style="margin:0 0 14px;padding-left:22px;font-size:14px;">{lis}</ul>'
+
+
+def _html_number_list(items: Iterable[str]) -> str:
+    lis = "".join(f"<li>{html.escape(str(item))}</li>" for item in items)
+    return f'<ol style="margin:0 0 14px;padding-left:22px;font-size:14px;">{lis}</ol>'
+
+
+def render_run_failure_alert(
+    settings: Settings,
+    window: str,
+    now: datetime | None = None,
+    run_url: str = "",
+) -> tuple[str, str, str]:
+    """GitHub Actions 自动运行失败时的运维告警；不涉及真实频道名或信号内容。"""
+    moment = format_beijing(now or beijing_now())
+    label = _window_alert_label(window)
+    subject = _header_text(
+        f"{_subject_prefix(settings)} 自动运行失败告警{_window_alert_suffix(window)}"
+    )
+    safe_url = _safe_public_url(run_url)
+    rows = [
+        ("告警类型", "GitHub Actions 自动运行失败"),
+        ("运行窗口", label),
+        ("检测时间（北京时间）", moment),
+    ]
+    if safe_url:
+        rows.append(("运行链接", safe_url))
+    impacts = [
+        "若失败发生在监听启动后，本窗口期间可能漏掉部分原始开单信号。",
+        "若失败发生在启动前，本窗口可能尚未开始监听。",
+    ]
+    suggestions = [
+        "打开 GitHub Actions 查看本次运行日志（正常日志不含真实频道名、凭据与信号详情）。",
+        "若失败与 SMTP 配置或网络有关，这封告警邮件本身也可能无法送达；请同时查看 GitHub Actions 页面、cron-job.org 任务历史与外部心跳（如已配置 healthchecks.io）。",
+        "cron-job.org 请求成功（HTTP 204）只代表 GitHub 已受理 dispatch，不代表本次 Actions 运行成功。",
+    ]
+    text_lines = [
+        "【自动运行失败告警】",
+        "",
+        "signal-notifier 检测到一次自动运行的 GitHub Actions 作业以失败状态结束，可能有步骤失败，监听未正常完成。",
+        "",
+        f"[边界] {OPS_NOTICE}",
+        "",
+        *[f"{key}: {value}" for key, value in rows],
+        "",
+        "可能影响:",
+        *[f"- {item}" for item in impacts],
+        "",
+        "建议排查:",
+        *[f"{index}. {item}" for index, item in enumerate(suggestions, 1)],
+        "",
+        "--",
+        _OPS_FOOTER,
+    ]
+    text = "\n".join(text_lines)
+    body = (
+        '<p style="margin:0 0 12px;font-size:14px;">signal-notifier 检测到一次自动运行的 '
+        "<strong>GitHub Actions 作业以失败状态结束</strong>，可能有步骤失败，监听未正常完成。</p>"
+        + _html_rows_table(rows)
+        + '<div style="margin:0 0 6px;font-size:13px;color:#52606d;font-weight:600;">可能影响</div>'
+        + _html_bullet_list(impacts)
+        + '<div style="margin:0 0 6px;font-size:13px;color:#52606d;font-weight:600;">建议排查</div>'
+        + _html_number_list(suggestions)
+    )
+    html_body = _html_ops_shell(
+        "自动运行失败告警", "信号监听 · 运行告警", "失败", "#c0392b", body
+    )
+    return subject, text, html_body
+
+
+def render_trigger_guard_alert(
+    settings: Settings,
+    window: str,
+    *,
+    reason: str = TRIGGER_GUARD_MISSING,
+    observed_status: str = "",
+    now: datetime | None = None,
+    deadline: datetime | None = None,
+) -> tuple[str, str, str]:
+    """GitHub schedule 后备运行前的触发检查告警；不涉及真实频道名或信号内容。"""
+    moment_dt = now or beijing_now()
+    moment = format_beijing(moment_dt)
+    label = _window_alert_label(window)
+    if reason == TRIGGER_GUARD_UNHEALTHY:
+        subject = _header_text(
+            f"{_subject_prefix(settings)} cron-job.org 触发的运行异常{_window_alert_suffix(window)}"
+        )
+        title = "cron-job.org 触发的运行异常"
+        badge = "运行异常"
+        lead = (
+            "GitHub Actions schedule 后备运行启动前，触发检查发现今天该窗口有由 cron-job.org 发起的 "
+            "workflow_dispatch 运行，但没有任何成功、排队或进行中的运行。"
+        )
+        causes = [
+            "GitHub Actions 运行失败、被取消或超时；触发本身可能已成功，但随后的运行异常。",
+            "若运行日志显示测试、依赖安装、配置或订阅失败，请按日志修复；若没有运行日志，请检查 workflow 是否被禁用。",
+        ]
+    else:
+        subject = _header_text(
+            f"{_subject_prefix(settings)} cron-job.org 主触发异常{_window_alert_suffix(window)}"
+        )
+        title = "cron-job.org 主触发异常"
+        badge = "主触发"
+        lead = (
+            "GitHub Actions schedule 后备运行启动前，触发检查未发现今天该窗口有任何由 cron-job.org 发起的 "
+            "workflow_dispatch 运行记录（无论成功、排队还是进行中）。"
+        )
+        causes = [
+            "cron-job.org 任务未执行、被禁用、请求超时或返回非成功状态。",
+            "GitHub PAT 失效或权限不足，或 GitHub 未受理 dispatch、未创建 Actions 运行。",
+        ]
+    rows: list[tuple[str, str]] = [
+        ("告警类型", "cron-job.org 触发检查"),
+        ("运行窗口", label),
+        ("检查时间（北京时间）", moment),
+    ]
+    if observed_status:
+        rows.append(("检测到的相关运行", _header_text(observed_status, 160)))
+    coverage_lines: list[str] = []
+    if deadline is not None:
+        deadline_text = format_beijing(deadline)
+        rows.append(("窗口截止时间（北京时间）", deadline_text))
+        if moment_dt.astimezone(BEIJING_TZ) >= deadline.astimezone(BEIJING_TZ):
+            coverage_lines.append(
+                f"本窗口截止时间（北京时间 {deadline_text}）已过，本次 GitHub schedule 后备运行无法再监听本窗口；本时段可能漏掉开单信号。"
+            )
+        else:
+            coverage_lines.append(
+                f"本窗口仍在运行期内（截止北京时间 {deadline_text}）。本次 GitHub schedule 后备运行会继续尝试启动监听，"
+                "若成功订阅可覆盖剩余时段；但从计划触发到现在的延迟期间仍可能漏掉信号。"
+            )
+    else:
+        coverage_lines.append("请结合 GitHub Actions 页面确认本次备用运行是否能在窗口内接管监听。")
+    suggestions = [
+        "查看 cron-job.org 控制台对应任务的执行历史与下次执行时间；正常应看到计划时间附近 status=1、HTTP 204。",
+        "若历史为 401/403、超时或请求失败：检查/轮换 GitHub PAT，更新后重新运行 setup_jobs.py。",
+        "cron-job.org 的失败/恢复/自动停用通知依赖控制台 Settings → Notification channels 中已启用并完成确认的邮箱渠道；REST API 只能设置任务级通知开关，无法创建或确认邮箱渠道。",
+        "若已有运行但失败：查看 GitHub Actions 日志；若未配置独立心跳（healthchecks.io），建议配置 HEARTBEAT_MORNING_URL / HEARTBEAT_AFTERNOON_URL，以便在 cron-job.org 完全不触发时也能收到邮件告警。",
+        "若在交易时段且无法及时恢复，可在 GitHub Actions 手动 Run workflow 并选择对应 window。",
+    ]
+    text_lines = [
+        f"【{title}】",
+        "",
+        lead,
+        "",
+        "可能原因:",
+        *[f"- {item}" for item in causes],
+        "",
+        f"[边界] {OPS_NOTICE}",
+        "",
+        *[f"{key}: {value}" for key, value in rows],
+        "",
+        "对本窗口的影响:",
+        *[f"- {item}" for item in coverage_lines],
+        "",
+        "建议排查:",
+        *[f"{index}. {item}" for index, item in enumerate(suggestions, 1)],
+        "",
+        "--",
+        _OPS_FOOTER,
+    ]
+    text = "\n".join(text_lines)
+    body = (
+        f'<p style="margin:0 0 12px;font-size:14px;">{html.escape(lead)}</p>'
+        + _html_rows_table(rows)
+        + '<div style="margin:0 0 6px;font-size:13px;color:#52606d;font-weight:600;">可能原因</div>'
+        + _html_bullet_list(causes)
+        + '<div style="margin:0 0 6px;font-size:13px;color:#52606d;font-weight:600;">对本窗口的影响</div>'
+        + _html_bullet_list(coverage_lines)
+        + '<div style="margin:0 0 6px;font-size:13px;color:#52606d;font-weight:600;">建议排查</div>'
+        + _html_number_list(suggestions)
+    )
+    html_body = _html_ops_shell(title, "信号监听 · 触发检查", badge, "#b7791f", body)
     return subject, text, html_body
 
 
@@ -1646,7 +1958,15 @@ def _format_channel_stats(stats: ListenerStats, settings: Settings) -> str:
     return "；".join(parts)
 
 
-def create_redis_client(settings: Settings) -> redis.Redis:
+def _redis_exc(name: str, message: str) -> Exception:
+    if redis is not None:
+        return getattr(redis, name)(message)
+    return ConnectionError(message)
+
+
+def create_redis_client(settings: Settings) -> Any:
+    if redis is None or Retry is None or NoBackoff is None:
+        raise RuntimeError("缺少依赖 redis，请先执行 pip install -r requirements.txt")
     return redis.Redis(
         host=settings.redis_host,
         port=settings.redis_port,
@@ -1681,6 +2001,7 @@ class SignalListener:
         stable_seconds: float = STABLE_SECONDS,
         receive_timeout: float = RECEIVE_TIMEOUT,
         status_interval: float = STATUS_INTERVAL,
+        on_subscribed: Callable[[], None] | None = None,
     ):
         self.settings = settings
         self._redis_factory = redis_factory
@@ -1699,6 +2020,7 @@ class SignalListener:
         self._stable_seconds = stable_seconds
         self._receive_timeout = receive_timeout
         self._status_interval = status_interval
+        self._on_subscribed = on_subscribed
 
     @staticmethod
     def _text(value: Any) -> str:
@@ -1739,7 +2061,7 @@ class SignalListener:
         for message in buffered:
             kind = message.get("type")
             if kind == "unsubscribe":
-                raise redis.ConnectionError("订阅已被取消")
+                raise _redis_exc("ConnectionError", "订阅已被取消")
             if kind == "message":
                 self._handle_message(message, stats)
         while True:
@@ -1755,14 +2077,14 @@ class SignalListener:
                 # PONG（type=pong）会由下一次 get_message() 返回。
                 if ping_deadline is not None:
                     if now >= ping_deadline:
-                        raise redis.TimeoutError("订阅连接 PING 无响应")
+                        raise _redis_exc("TimeoutError", "订阅连接 PING 无响应")
                 elif now - last_seen >= self._idle_seconds:
                     pubsub.ping()
                     ping_deadline = now + self._io_timeout
             else:
                 kind = message.get("type") if isinstance(message, dict) else None
                 if kind == "unsubscribe":
-                    raise redis.ConnectionError("订阅已被取消")
+                    raise _redis_exc("ConnectionError", "订阅已被取消")
                 if kind == "message":
                     self._handle_message(message, stats)
                 last_seen = now
@@ -1791,6 +2113,7 @@ class SignalListener:
             raise ConfigError("未配置监听频道")
         end_at = self._clock() + duration_seconds
         failures = 0
+        subscribed_notified = False
         while self._clock() < end_at:
             started_at: float | None = None
             try:
@@ -1816,11 +2139,20 @@ class SignalListener:
                             if ack_kind == "subscribe" and ack_channel in channels:
                                 acked.add(ack_channel)
                             elif ack_kind == "unsubscribe":
-                                raise redis.ConnectionError("订阅已被取消")
+                                raise _redis_exc("ConnectionError", "订阅已被取消")
                             elif ack_kind == "message":
                                 buffered.append(ack)
                         if len(acked) < len(channels):
-                            raise redis.TimeoutError("未收到频道订阅确认")
+                            raise _redis_exc("TimeoutError", "未收到频道订阅确认")
+                        if self._on_subscribed is not None and not subscribed_notified:
+                            subscribed_notified = True
+                            try:
+                                self._on_subscribed()
+                            except Exception as callback_exc:
+                                self._logger.warning(
+                                    "订阅成功回调执行失败（不影响监听）：%s",
+                                    self.settings.redact(callback_exc),
+                                )
                         started_at = self._clock()
                         if failures:
                             self._logger.info(
@@ -1839,7 +2171,7 @@ class SignalListener:
                             failures = 0
                             self._alert_tracker.record_success()
                         return stats
-            except (redis.RedisError, OSError, UnicodeError) as exc:
+            except _REDIS_ERRORS as exc:
                 if self._clock() >= end_at:
                     return stats
                 if started_at is not None and self._clock() - started_at >= self._stable_seconds:
@@ -1901,6 +2233,50 @@ def send_direct_with_retries(
             time.sleep(delay)
 
 
+def ping_heartbeat(
+    url: str,
+    window: str,
+    *,
+    logger: logging.Logger = LOG,
+    redact: Callable[[Any], str] = lambda value: str(value),
+    timeout: float = HEARTBEAT_TIMEOUT,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> bool:
+    """自动窗口首次成功订阅后 GET 外部心跳 URL；日志与返回值不暴露 URL。"""
+    if not url:
+        return False
+    label = WINDOW_LABELS.get(window, window)
+    request = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "signal-notifier-heartbeat"},
+    )
+    try:
+        with opener(request, timeout=timeout) as response:
+            status = getattr(response, "status", None)
+            if status is None:
+                status = response.getcode()
+            if not 200 <= int(status) < 300:
+                logger.warning(
+                    "%s窗口运行心跳返回非成功状态（HTTP %s；URL 不写入日志）",
+                    label,
+                    status,
+                )
+                return False
+    except Exception as exc:
+        logger.warning(
+            "%s窗口运行心跳发送失败（不影响监听；URL 不写入日志）：%s",
+            label,
+            redact(exc),
+        )
+        return False
+    logger.info(
+        "%s窗口运行心跳已上报（已在自动窗口成功订阅 Redex；URL 不写入日志）",
+        label,
+    )
+    return True
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Redex 原始开单信号邮件监听器（只做提醒，不连接同花顺、不委托下单）"
@@ -1922,10 +2298,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="只发送一封测试邮件后退出，不连接 Redex",
     )
+    mode.add_argument(
+        "--failure-alert",
+        choices=("morning", "afternoon", "unknown"),
+        metavar="{morning,afternoon,unknown}",
+        help="只发送一封自动运行失败告警邮件后退出（供自动运行 failure 步骤使用，不连接 Redex）",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="演练模式：不发送真实邮件，把完整邮件内容打印到日志（仍需 Redis 配置）",
+        help="演练模式：不发送真实邮件，把完整邮件内容打印到日志（监听模式仍需 Redis 配置）",
     )
     parser.add_argument(
         "--announce",
@@ -1938,8 +2320,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    if not (args.window or args.minutes is not None or args.test_mail):
-        parser.error("必须指定 --window、--minutes 或 --test-mail 之一")
+    if not (args.window or args.minutes is not None or args.test_mail or args.failure_alert):
+        parser.error("必须指定 --window、--minutes、--test-mail 或 --failure-alert 之一")
     if args.minutes is not None and not 1 <= args.minutes <= MAX_MINUTES:
         parser.error(f"--minutes 必须在 1–{MAX_MINUTES} 之间")
     if args.announce and not (args.window or args.minutes is not None):
@@ -1950,6 +2332,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     configure_logging()
     args = parse_args(argv)
+
+    if args.failure_alert:
+        try:
+            settings = load_settings(require_redis=False, require_smtp=not args.dry_run)
+        except ConfigError as exc:
+            LOG.error("配置错误：%s", exc)
+            return 2
+        try:
+            subject, text, html_body = render_run_failure_alert(
+                settings,
+                args.failure_alert,
+                run_url=os.environ.get("RUN_URL", "").strip(),
+            )
+            if args.dry_run:
+                DryRunSender(LOG).send(subject, text, html_body)
+                LOG.info("自动运行失败告警演练完成（未真实发送，也不需要 SMTP 配置）")
+            else:
+                send_direct_with_retries(
+                    SmtpSender(settings), settings, subject, text, html_body, LOG,
+                    kind="失败告警",
+                )
+                LOG.info("自动运行失败告警邮件已发送")
+            return 0
+        except Exception as exc:
+            LOG.error("自动运行失败告警邮件发送失败：%s", settings.redact(exc))
+            return 1
 
     if args.test_mail:
         try:
@@ -1976,6 +2384,9 @@ def main(argv: list[str] | None = None) -> int:
         settings = load_settings(require_redis=True, require_smtp=not args.dry_run)
     except ConfigError as exc:
         LOG.error("配置错误：%s", exc)
+        return 2
+    if redis is None:
+        LOG.error("缺少依赖 redis，无法监听 Redex；请先执行 pip install -r requirements.txt")
         return 2
 
     now = beijing_now()
@@ -2005,6 +2416,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     if len(settings.redis_channels) < 2:
         LOG.info("当前仅配置 1 个 Redis 频道；如需第二个频道，请配置 REDIS_CHANNEL_2")
+    heartbeat_url = settings.heartbeat_url_for_window(args.window)
+    on_subscribed: Callable[[], None] | None = None
+    if args.window is not None:
+        if not heartbeat_url:
+            LOG.info("%s窗口运行心跳：未配置（不发送外部心跳）", WINDOW_LABELS[args.window])
+        elif args.dry_run:
+            LOG.info("%s窗口运行心跳：已配置（演练模式不上报，URL 不写入日志）", WINDOW_LABELS[args.window])
+        else:
+            LOG.info("%s窗口运行心跳：已配置（订阅成功后上报，URL 不写入日志）", WINDOW_LABELS[args.window])
+
+            def on_subscribed() -> None:
+                ping_heartbeat(
+                    heartbeat_url,
+                    args.window,
+                    logger=LOG,
+                    redact=settings.redact,
+                )
+
     if args.dry_run:
         LOG.info("演练模式：不连接 SMTP；完整邮件内容会打印到日志（公开仓库的 Actions 日志将公开这些内容）")
         notifier: Any = InlineNotifier(DryRunSender(LOG).send, logger=LOG, redact=settings.redact)
@@ -2031,6 +2460,7 @@ def main(argv: list[str] | None = None) -> int:
         notifier=notifier,
         logger=LOG,
         alert_tracker=RedisAlertTracker(settings.redis_alert_after),
+        on_subscribed=on_subscribed,
     )
 
     if args.announce or settings.notify_startup:

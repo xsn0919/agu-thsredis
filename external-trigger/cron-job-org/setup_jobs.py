@@ -6,8 +6,13 @@
     $env:GH_PAT = '<fine-grained GitHub PAT>'
     python setup_jobs.py
 
-脚本是幂等的：按任务标题查找，存在则 PATCH 更新，不存在则 PUT 创建。
+脚本是幂等的：按任务标题查找，存在则 PATCH 更新，不存在则 PUT 创建；
+每次写入后用 GET /jobs/<id> 回读校验 enabled 与通知字段。
 不会打印 API key、GitHub PAT 或请求头内容。
+
+注意：cron-job.org REST API 只能设置任务级通知开关与 mode，无法创建、列出或确认
+邮箱通知渠道；请在 cron-job.org 控制台 Settings → Notification channels 中启用并
+确认邮箱渠道（详见同目录 README.md）。
 """
 
 from __future__ import annotations
@@ -28,6 +33,19 @@ GH_DISPATCH_URL = (
 FOLDER_TITLE = "Redex 开单信号提醒"
 TIMEZONE = "Asia/Shanghai"
 WEEKDAYS = [1, 2, 3, 4, 5]  # cron-job.org: 0=Sunday
+
+# cron-job.org JobNotificationSettings:
+#   onFailure/onFailureCount/onSuccess(恢复)/onDisable 全部开启；
+#   mode: 0=None, 1=All notification channels, 2=Selected channels。
+# REST API 无法管理通知渠道本身，收件邮箱需在控制台 Settings → Notification channels 启用并确认。
+NOTIFICATION_SETTINGS: dict[str, Any] = {
+    "onFailure": True,
+    "onFailureCount": 1,
+    "onSuccess": True,
+    "onDisable": True,
+    "onSslCertExpiry": False,
+    "mode": 1,
+}
 
 # (任务标题, 北京时间小时, 分钟, window 输入)
 JOBS = [
@@ -68,6 +86,43 @@ def github_headers(token: str) -> dict[str, str]:
     }
 
 
+def notification_payload() -> dict[str, Any]:
+    return dict(NOTIFICATION_SETTINGS)
+
+
+def _notification_value_matches(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, bool):
+        return actual is expected
+    if isinstance(expected, int):
+        return isinstance(actual, int) and not isinstance(actual, bool) and actual == expected
+    return actual == expected
+
+
+def verify_job_details(details: Any, title: str, folder_id: int) -> list[str]:
+    """回读校验任务是否启用且通知字段符合预期；返回问题列表（不包含凭据）。"""
+    if not isinstance(details, dict) or not details:
+        return ["jobDetails missing or invalid"]
+    problems: list[str] = []
+    if details.get("enabled") is not True:
+        problems.append("enabled is not true")
+    if details.get("title") != title:
+        problems.append("title mismatch")
+    if details.get("folderId") != folder_id:
+        problems.append("folderId mismatch")
+    notification = details.get("notification")
+    if not isinstance(notification, dict):
+        problems.append("notification missing")
+        return problems
+    for key, expected in NOTIFICATION_SETTINGS.items():
+        if key not in notification:
+            problems.append(f"notification.{key} is missing (expected {expected!r})")
+            continue
+        actual = notification[key]
+        if not _notification_value_matches(actual, expected):
+            problems.append(f"notification.{key}={actual!r} (expected {expected!r})")
+    return problems
+
+
 def job_payload(title: str, hour: int, minute: int, window: str, folder_id: int, token: str) -> dict[str, Any]:
     return {
         "job": {
@@ -89,13 +144,7 @@ def job_payload(title: str, hour: int, minute: int, window: str, folder_id: int,
             },
             "requestMethod": 1,  # POST
             "auth": {"enable": False, "user": "", "password": ""},
-            "notification": {
-                "onFailure": True,
-                "onFailureCount": 1,
-                "onSuccess": True,
-                "onDisable": True,
-                "onSslCertExpiry": False,
-            },
+            "notification": notification_payload(),
             "extendedData": {
                 "headers": github_headers(token),
                 "body": json.dumps(
@@ -134,6 +183,7 @@ def main() -> int:
         job.get("title"): int(job["jobId"])
         for job in api(api_key, "GET", "/jobs").get("jobs", [])
     }
+    failed: list[str] = []
     for title, hour, minute, window in JOBS:
         payload = job_payload(title, hour, minute, window, folder_id, token)
         if title in existing:
@@ -146,7 +196,36 @@ def main() -> int:
         print(f"{action} jobId={job_id} {title} window={window}")
         # 创建限速 1 次/秒、5 次/分钟；更新限速 5 次/秒。保守统一间隔。
         time.sleep(1.2 if action == "created" else 0.5)
-    print("done; verify nextExecution and history in cron-job.org console or API")
+        try:
+            details = api(api_key, "GET", f"/jobs/{job_id}").get("jobDetails")
+            problems = verify_job_details(details, title, folder_id)
+        except Exception as exc:
+            problems = [f"GET /jobs/{job_id} failed: {exc}"]
+        if problems:
+            failed.append(f"jobId={job_id}")
+            print(
+                f"verification FAILED jobId={job_id}: " + "; ".join(problems),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"verified jobId={job_id}: enabled=true, notification mode=1, "
+                "onFailure=true, onSuccess=true, onDisable=true"
+            )
+    print(
+        "IMPORTANT: REST API cannot create/list/verify notification channels. "
+        "In https://console.cron-job.org -> Settings -> Notification channels, "
+        "add and confirm an email channel (or enable the built-in account email), "
+        "then send a test notification from the console."
+    )
+    if failed:
+        print(
+            f"done with verification failures: {', '.join(failed)}; "
+            "inspect the cron-job.org job notification settings and console channels",
+            file=sys.stderr,
+        )
+        return 1
+    print("done; all 4 jobs verified (enabled + notification flags + mode=1)")
     return 0
 
 
