@@ -46,6 +46,7 @@ SMTP 发信（465 SSL / 587 STARTTLS / 其他端口自动升级或显式指定�
 - **日志隐私**：正常模式下日志只包含连接状态、邮件编号/类别与计数，**不打印**股票代码、策略、价格、原始消息、真实频道名、邮箱地址或密码；分频道日志与 60 秒统计只显示“频道1/频道2”。错误信息中的凭据、频道名和邮箱会被替换成 `***`。频道名只出现在发给你自己的邮件（信号、测试、启动通知、Redis 告警）里。演练模式（`--dry-run`）例外：它会按设计把完整邮件内容（含频道名）打印到日志，公开仓库慎用。
 - **失败告警（四层）**：cron-job.org 失败/停用通知（需在控制台配置并确认邮箱渠道）→ GitHub Actions 自动运行失败时的 SMTP 失败告警 → GitHub schedule 后备运行前由 `trigger_guard.py` 审计当天主触发记录，缺失或不健康时发 SMTP 告警 → 可选 healthchecks.io 外部心跳（自动窗口首次成功订阅后 ping，未 ping 由 healthchecks.io 发邮件）。运维告警邮件不含真实频道名，也不包含“收到原始开单信号”的话术。详见 [4.5 失败告警与外部心跳](#45-失败告警与外部心跳四层)。
 - **外部心跳**：配置 `HEARTBEAT_MORNING_URL` / `HEARTBEAT_AFTERNOON_URL` 后，只在自动窗口首次完整订阅 Redex 成功后 GET ping 一次；URL 含 token，不写入日志。
+- **A 股交易日守卫**：自动触发（cron-job.org 的 `window=morning/afternoon` 与 6 条 GitHub schedule）仅在 A 股交易日执行。workflow 在 checkout 后先运行 `trading_calendar.py`：周末、法定节假日（内置 2026–2027 年深交所官方休市日历，其他年份实时查询深交所交易日历接口，失败时用腾讯 `sh000300` 行情日期兜底，全部不可用时按工作日 fail-open）会跳过后续全部步骤（不安装依赖、不连接 Redis、不发信、不上报心跳）；`notify_listener.py --window` 内也有同样的二次守卫。手动 `window=none`（`test_mail` / `dry_run` / `minutes`）不受交易日限制。
 
 ## 目录
 
@@ -54,10 +55,11 @@ SMTP 发信（465 SSL / 587 STARTTLS / 其他端口自动升级或显式指定�
 external-trigger/cron-job-org/           cron-job.org 主触发说明与 setup_jobs.py
 notify_listener.py                       主程序（纯 Python + redis；运维告警只依赖标准库）
 trigger_guard.py                         GitHub schedule 后备运行前的 cron-job.org 触发审计
+trading_calendar.py                      A 股交易日判定（仅标准库，供自动任务前置守卫使用）
 requirements.txt                         固定 redis==8.2.1
 .env.example                             本地配置模板（复制为 .env，不要提交）
 .gitignore                               忽略 .env、缓存等
-tests/                                   124 项单元测试（无需真实 Redis/SMTP）
+tests/                                   137 项单元测试（无需真实 Redis/SMTP）
 README.md
 ```
 
@@ -198,7 +200,7 @@ cron-job.org 免费账户下建有文件夹 `Redex 开单信号提醒`，4 个�
 - cron-job.org 实际执行可能比计划晚数秒到数十秒（2026-12-25 实测：验证任务 10:43:00→10:43:08，晚约 8 秒；下午主触发 11:50:00→11:50:21，晚约 22 秒；下午备用 12:00:00→12:00:40，晚约 40 秒），相对 71–75 分钟的提前量可以接受。
 - **并发与全程实测（2026-12-25）**：11:50 主触发创建 run `51719881504`（`workflow_dispatch`，`window=afternoon`，head `8b3c27a`），11:50:52 进入 `Run notifier`，实际监听至 15:05 截止，最终 `success`；12:00 备用触发创建 run `51721101821`，状态为 `pending` 且未启动 job，同一时刻只有主运行在监听。随后该备用 run 被旧并发组下延迟的上午 schedule 取消（见上一条），未影响主运行。
 - 单个 job 上限 6 小时，workflow 设 `timeout-minutes: 300`；最长自动窗口 08:00→11:35 为 215 分钟，加冷启动、单元测试与退出 flush 仍有余量。
-- 仅按工作日触发（cron-job.org 与 UTC `1-5` 均对应北京时间周一至周五的同一日期）。中国法定节假日仍会触发，但通常无信号、不产生邮件。
+- **A 股交易日守卫**：cron-job.org 与 UTC `1-5` 只能表达周一至周五，因此节假日过滤放在 workflow 与脚本内。自动触发（`window=morning/afternoon` 与 GitHub schedule）在 checkout 后先执行 `trading_calendar.py` 前置检查：非交易日（周末、法定节假日）只运行 checkout 与检查步骤，其余步骤全部跳过，运行以成功结束，不安装依赖、不连接 Redis、不发信、不上报心跳；`notify_listener.py --window` 内另有二次守卫。手动 `window=none` 不受限制。判定优先使用内置 2026–2027 年深交所官方休市日历（已与官方接口逐日核对），其他年份实时查询深交所交易日历接口，接口不可用时用腾讯 `sh000300` 最新行情日期兜底（09:45 后仍无当日行情判为休市；09:45 前无法判定时按工作日放行），全部不可用时 fail-open 按工作日执行。
 - 公开仓库 60 天无活动后，GitHub 可能停用 `schedule`；届时手动触发一次或提交一次即可重新启用（以 GitHub 当前策略为准）。cron-job.org 的 `workflow_dispatch` 不依赖 `schedule` 是否启用，但若 GitHub Actions 或该 workflow 本身被禁用，仍会失败。
 
 #### 4.4 交易时段覆盖核对
@@ -275,8 +277,8 @@ Linux/macOS 下 `pip install -r requirements.txt` 与 `python3` 即可；`requir
 
 | 参数 | 说明 |
 | --- | --- |
-| `--window morning` | 运行到北京时间当天 11:35；已过截止时间直接退出 0 |
-| `--window afternoon` | 运行到北京时间当天 15:05；已过截止时间直接退出 0 |
+| `--window morning` | 仅 A 股交易日运行到北京时间当天 11:35；非交易日或已过截止时间直接退出 0 |
+| `--window afternoon` | 仅 A 股交易日运行到北京时间当天 15:05；非交易日或已过截止时间直接退出 0 |
 | `--minutes N` | 手动运行 N 分钟后退出，`1 ≤ N ≤ 180` |
 | `--test-mail` | 只发送测试邮件并退出（不连接 Redex） |
 | `--failure-alert {morning,afternoon,unknown}` | 只发送一封“自动运行失败告警”运维邮件并退出（供 workflow 失败步骤调用，不连接 Redex） |
@@ -334,7 +336,7 @@ Linux/macOS 下 `pip install -r requirements.txt` 与 `python3` 即可；`requir
 - **单封邮件内容**：不做截断；异常超长的消息可能被 SMTP 服务商拒收，日志会显示脱敏后的原因。
 - **只支持原始 UTF-8/文本**：Redis 客户端使用 `decode_responses=True`，非 UTF-8 数据会被替换解码。
 - **时区**：所有窗口、日志时间、邮件时间统一按北京时间（UTC+8，无夏令时）；与 Runner 本地时区无关；cron-job.org 任务时区也设为 `Asia/Shanghai`。
-- **已验证与未验证**：仓库内 124 项单元测试使用假 Redis/SMTP 验证协议与逻辑（双频道配置与脱敏、按频道独立去重、频道邮件渲染与 HTML 转义/主题注入防护、频道切换错峰发信、双频道订阅/路由/分频道统计/部分 ACK 重连；本轮新增失败告警/触发审计文案与渲染、心跳配置/脱敏/回调/上报、可选 redis 导入与 CLI 演练、`trigger_guard.py` 运行筛选与 API/告警/演练、`setup_jobs.py` 通知字段/完整请求与时间表回读校验/`someFailed` 与重复任务保护/API 故障处理），并额外用真实 redis-py 8.2.1 客户端对本地 RESP2 模拟服务验证过订阅/心跳/重连。
+- **已验证与未验证**：仓库内 137 项单元测试使用假 Redis/SMTP 验证协议与逻辑（含 `trading_calendar.py` 交易日判定与 `--window` 节假日跳过）（双频道配置与脱敏、按频道独立去重、频道邮件渲染与 HTML 转义/主题注入防护、频道切换错峰发信、双频道订阅/路由/分频道统计/部分 ACK 重连；本轮新增失败告警/触发审计文案与渲染、心跳配置/脱敏/回调/上报、可选 redis 导入与 CLI 演练、`trigger_guard.py` 运行筛选与 API/告警/演练、`setup_jobs.py` 通知字段/完整请求与时间表回读校验/`someFailed` 与重复任务保护/API 故障处理），并额外用真实 redis-py 8.2.1 客户端对本地 RESP2 模拟服务验证过订阅/心跳/重连。
   - 2026-12-26 本轮本地验证（临时目录，不读取真实 `.env`，不连接真实 Redis/SMTP，未在 GitHub Actions 运行）：124 项单元测试通过、ruff 无告警、py_compile 通过；workflow 用 YAML `BaseLoader` 解析通过（7 个步骤、6 条 schedule、`permissions: actions: read`，触发审计与失败告警步骤只注入 SMTP/MAIL 相关 Secrets，不注入 Redis/心跳）；用 `python -S`（不加载 site-packages，模拟 `redis` 未安装）运行 `notify_listener.py --failure-alert {morning,afternoon,unknown} --dry-run` 均退出 0，主题与运维边界文案正确、无 Traceback、无信号邮件话术；缺失 redis 时监听模式明确退出 2；模拟 `trigger_guard.py` 缺少 `GITHUB_TOKEN` 退出 1、触发缺失/不健康告警 `--dry-run` 输出正确且无敏感值；所有输出均未泄露测试用频道名、密码、邮箱、PAT 或心跳 URL。
   - 2026-12-26 远程部署验证（代码 commit `2ff1429` 已推送 `main`）：① 用新版 `setup_jobs.py` 更新 4 个 cron-job.org 任务（jobId 9155993–9155996），4 条均回读 `verified ... notification mode=1`、`enabled=true`、`onFailure/onSuccess/onDisable=true`，退出码 0；REST API 无法查询/验证通知渠道，脚本结束时已打印控制台配置提醒。② 手动触发 `test_mail=true` 运行 `51907159249`（`workflow_dispatch`，`window=none`，head `2ff1429`）成功：Actions 中 118 项单元测试通过（`Ran 118 tests` / `OK`），`Run notifier` 发送测试邮件成功；`Check cron-job.org trigger health` 与 `Send automatic failure alert` 按事件条件跳过；日志扫描未出现真实频道名、Redex 密码、SMTP 授权码、心跳 URL 或 GitHub token。
   - 2026-12-26 最终深入核查（本地，未改 workflow 运行逻辑）：GitHub 仓库仍为 Public、默认分支 `main`、workflow 状态 `active`，Secrets 仍为 12 个且未设置 `HEARTBEAT_MORNING_URL` / `HEARTBEAT_AFTERNOON_URL`；实时 GET 4 个 cron-job.org 任务详情确认 URL、方法、30 秒超时、时区、时间表、下次执行时间、Authorization 头、body 与通知字段匹配预期；复查 actions/toolkit #1034 与 RunsOn 文档确认 `continue-on-error: true` 步骤失败后 `failure()` 仍为 false（guard 自身失败不会误触发失败告警步骤）；复核告警邮件渲染与真实 `.env` 敏感值比对无泄露；增强 `setup_jobs.py` 为完整字段回读校验（URL/方法/超时/`saveResponses`/`redirectSuccess`/`auth.enable`/`schedule`/headers/body），新增 `someFailed=true` 与同名重复任务拒绝写入保护、初始 API 失败明确返回 1（不打印 Traceback），并补测试至 124 项（ruff、py_compile、`git diff --check` 通过）。核查期间 cron-job.org API 返回 429（配额/限流），未能再次拉取完整 `/jobs` 列表复核其余任务 URL，新版 `setup_jobs.py` 也尚未用真实 API 重新执行；4 条历史任务详情已人工核对匹配新校验字段。

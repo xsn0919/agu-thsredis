@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+import trading_calendar
+
 try:
     import redis
     from redis.backoff import NoBackoff
@@ -2332,6 +2334,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     configure_logging()
     args = parse_args(argv)
+
+    # 自动窗口（--window morning/afternoon）只在 A 股交易日启动监听；
+    # 手动 --minutes / --test-mail / --failure-alert 不受交易日限制。
+    if args.window is not None:
+        label = WINDOW_LABELS[args.window]
+        try:
+            trading_day = trading_calendar.resolve_trading_day(beijing_now())
+        except Exception as exc:
+            LOG.warning("交易日校验异常，按原逻辑继续：%s", exc)
+        else:
+            if not trading_day.is_trading_day:
+                LOG.info(
+                    "%s窗口：%s 非 A 股交易日（%s，来源=%s），本次不启动监听",
+                    label,
+                    trading_day.date_str,
+                    trading_day.detail,
+                    trading_day.source,
+                )
+                return 0
+            if not trading_day.confirmed:
+                LOG.warning("交易日校验未确认（%s）；按工作日继续", trading_day.detail)
 
     if args.failure_alert:
         try:

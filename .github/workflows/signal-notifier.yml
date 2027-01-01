@@ -84,7 +84,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # A 股交易日守卫：自动触发（cron-job.org 的 window=morning/afternoon 与 6 条
+      # GitHub schedule）在周末/法定节假日只运行本步骤与 checkout，后续步骤全部跳过，
+      # 不安装依赖、不监听 Redis、不发信、不上报心跳。手动 window=none 不受限制。
+      - name: Check A-share trading day
+        id: trading_day
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_WINDOW: ${{ inputs.window }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_WINDOW" != "morning" ] && [ "$INPUT_WINDOW" != "afternoon" ]; then
+            echo "手动运行（window=none）：跳过交易日校验"
+            echo "is_trading_day=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 trading_calendar.py --github-output
+
       - name: Set up Python
+        if: steps.trading_day.outputs.is_trading_day == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -92,16 +111,18 @@ jobs:
           cache-dependency-path: requirements.txt
 
       - name: Install dependencies
+        if: steps.trading_day.outputs.is_trading_day == 'true'
         run: python -m pip install --disable-pip-version-check -r requirements.txt
 
       - name: Run unit tests
+        if: steps.trading_day.outputs.is_trading_day == 'true'
         run: python -m unittest discover -s tests -v
 
       # 仅在 GitHub schedule 后备运行时审计当日是否已有 cron-job.org 主触发运行；
       # 只注入 SMTP 配置（用于异常告警）和 github.token，不注入 Redis / 心跳凭据。
       # continue-on-error 保证检查自身故障绝不阻断后续备用监听。
       - name: Check cron-job.org trigger health
-        if: github.event_name == 'schedule'
+        if: steps.trading_day.outputs.is_trading_day == 'true' && github.event_name == 'schedule'
         continue-on-error: true
         shell: bash
         env:
@@ -132,6 +153,7 @@ jobs:
 
       # Secrets 只注入到真正需要发信/订阅的这一步，不暴露给 checkout/setup-python/测试/触发检查步骤
       - name: Run notifier
+        if: steps.trading_day.outputs.is_trading_day == 'true'
         shell: bash
         env:
           PYTHONUNBUFFERED: '1'
@@ -205,7 +227,7 @@ jobs:
       # 普通手动运行与 test_mail 不发。只注入 SMTP 配置，不注入 Redis / 心跳凭据；
       # notify_listener.py 对 redis 依赖是可选导入，pip install 失败时该步骤仍可发信。
       - name: Send automatic failure alert
-        if: failure() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.window == 'morning' || inputs.window == 'afternoon')))
+        if: failure() && steps.trading_day.outputs.is_trading_day == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.window == 'morning' || inputs.window == 'afternoon')))
         continue-on-error: true
         shell: bash
         env:
